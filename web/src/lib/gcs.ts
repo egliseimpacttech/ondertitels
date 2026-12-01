@@ -19,7 +19,6 @@ async function probeResumableOffset(sessionUrl: string, totalSize: number): Prom
   const res = await fetch(sessionUrl, {
     method: 'PUT',
     headers: {
-      'Content-Length': '0',
       'Content-Range': `bytes */${totalSize}`,
     },
   });
@@ -62,7 +61,14 @@ export async function uploadResumableWithRetry(
       if (res.status === 308) {
         const range = res.headers.get('Range') || res.headers.get('range') || '';
         const m = /bytes=0-(\d+)/i.exec(range);
-        offset = m ? Number(m[1]) + 1 : end;
+        if (m) {
+          offset = Number(m[1]) + 1;
+        } else {
+          offset = await probeResumableOffset(sessionUrl, total);
+        }
+        if (offset < end && offset <= 0) {
+          throw new Error('Le stockage n’a pas confirmé le bloc envoyé.');
+        }
         retries = 0;
         onProgress?.(offset, total);
         continue;
@@ -72,8 +78,17 @@ export async function uploadResumableWithRetry(
         onProgress?.(total, total);
         return;
       }
-      throw new Error(`Échec du transfert d’un bloc : ${res.status}`);
-    } catch {
+      if (res.status === 400 || res.status === 401 || res.status === 403 ||
+          res.status === 404 || res.status === 410 || res.status === 416) {
+        throw new Error(`Échec du transfert d’un bloc : ${res.status}`);
+      }
+      throw new Error(`Échec temporaire du transfert d’un bloc : ${res.status}`);
+    } catch (error) {
+      if (error instanceof Error &&
+          (error.message.startsWith('Échec du transfert') ||
+           error.message.startsWith('Le stockage'))) {
+        throw error;
+      }
       retries += 1;
       if (retries > maxRetries) {
         throw new Error('Téléversement en pause trop longtemps. Vérifiez Internet et réessayez.');

@@ -15,6 +15,9 @@ export const TARGET_LANGUAGES: LangOption[] = [
   { code: 'pt', label: 'Portugais' },
   { code: 'zh', label: 'Chinois' },
   { code: 'sw', label: 'Swahili' },
+  { code: 'fi', label: 'Finnois' },
+  { code: 'de', label: 'Allemand' },
+  { code: 'it', label: 'Italien' },
 ];
 
 export const CINEMA_LANG_ROWS = TARGET_LANGUAGES;

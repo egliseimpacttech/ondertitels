@@ -1,16 +1,27 @@
 [
   {
     "origin": [
-      "https://ondertitels-331437655213.europe-west1.run.app"
+      "*"
     ],
     "method": [
       "PUT",
       "GET",
-      "HEAD"
+      "HEAD",
+      "POST",
+      "OPTIONS"
+    ],
+    "requestHeader": [
+      "Content-Type",
+      "Content-Range",
+      "Content-Length",
+      "X-Upload-Content-Length",
+      "X-Goog-Resumable"
     ],
     "responseHeader": [
       "Content-Type",
-      "x-goog-resumable"
+      "Content-Range",
+      "Range",
+      "X-Goog-Resumable"
     ],
     "maxAgeSeconds": 3600
   }

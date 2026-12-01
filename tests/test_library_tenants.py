@@ -83,6 +83,22 @@ def test_tenant_libraries_are_isolated(local_library):
         assert library.get_file(files[0]["id"])[0] == b"first church"
 
 
+def test_cinema_share_tokens_are_persistent_tenant_scoped_and_revocable(local_library):
+    with library.tenant_scope("church-a", 100):
+        token = library.get_or_create_cinema_share_token()
+        assert token == library.get_or_create_cinema_share_token()
+        assert library.get_cinema_share_token() == token
+        assert library.cinema_share_token_is_valid(token)
+
+    with library.tenant_scope("church-b", 100):
+        assert not library.cinema_share_token_is_valid(token)
+
+    with library.tenant_scope("church-a", 100):
+        assert library.revoke_cinema_share_token()
+        assert not library.cinema_share_token_is_valid(token)
+        assert not library.revoke_cinema_share_token()
+
+
 def test_upload_that_exceeds_storage_limit_is_rejected_without_overwriting(local_library):
     with library.tenant_scope("church-a", 4):
         library.upload_file(b"safe", "sermon.txt")

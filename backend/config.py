@@ -126,8 +126,12 @@ APP_BASE_URL = (os.getenv("APP_BASE_URL", "") or "").strip()
 ALLOWED_EMAILS = os.getenv("ALLOWED_EMAILS", "")
 
 # Admin allowlist (comma-separated emails). If empty: fall back to ALLOWED_EMAILS.
-# Admins can "invite" users by generating a password reset link.
+# Admins can invite users by email.
 ADMIN_EMAILS = os.getenv("ADMIN_EMAILS", "")
+
+# Resend sends account invitation emails containing Firebase action links.
+RESEND_API_KEY = (os.getenv("RESEND_API_KEY", "") or "").strip()
+INVITE_FROM_EMAIL = (os.getenv("INVITE_FROM_EMAIL", "") or "").strip()
 
 # Debug settings
 DEBUG = os.getenv("DEBUG", "false").lower() in ("true", "1", "yes", "on")
@@ -171,9 +175,9 @@ YTDLP_EXTRACTOR_ARGS = (
 )
 
 # Language config: which API to use per target language
-# DeepL: NL, EN, PT, ES, ZH, FR, SW (with OpenAI fallback)
+# DeepL: NL, EN, PT, ES, ZH, FR, SW, FI, DE, IT (with OpenAI fallback)
 # OpenAI: Malgasy, Kikongo, Tshiluba, Lingala (with DeepL fallback)
-DEEPL_LANGUAGES = {"nl", "en", "pt", "es", "zh", "fr", "sw"}
+DEEPL_LANGUAGES = {"nl", "en", "pt", "es", "zh", "fr", "sw", "fi", "de", "it"}
 OPENAI_LANGUAGES = {"mg", "kg", "ts", "ln"}
 
 # Target languages for the app (code -> English display name, no region suffix)
@@ -189,6 +193,9 @@ TARGET_LANGUAGES = {
     "pt": "Portuguese",
     "zh": "Chinese",
     "sw": "Swahili",
+    "fi": "Finnish",
+    "de": "German",
+    "it": "Italian",
 }
 
 # ElevenLabs TTS defaults (server-side; end users should not provide API/model/voice IDs)

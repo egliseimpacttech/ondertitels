@@ -4,14 +4,17 @@ import {
   Download,
   Film,
   FolderPlus,
+  Minimize2,
   MoreVertical,
   Pencil,
+  Plus,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui/Button';
+import { JobResult } from '@/components/ui/JobResult';
 import { Modal } from '@/components/ui/Modal';
 import {
   apiBase,
@@ -22,9 +25,14 @@ import {
   uploadMultipartWithProgress,
 } from '@/lib/api';
 import { ensureIdToken } from '@/lib/firebase';
+import { runBackgroundUpload } from '@/lib/backgroundUploads';
+import { runJob, type JobProgress } from '@/lib/jobs';
+import { uploadLibraryFile } from '@/lib/libraryUpload';
 import { CINEMA_LANG_ROWS } from '@/lib/languages';
 import type { CinemaMeta, LibraryFile, LibraryFolder, LibraryListing, VttListItem } from '@/types';
 import { VIEW_PATHS } from '@/types';
+
+type CinemaSubtitleSelection = { language: string; vttId: string };
 
 export function LibraryPage() {
   const { isAdmin } = useAuth();
@@ -32,6 +40,10 @@ export function LibraryPage() {
   const [path, setPath] = useState('');
   const [data, setData] = useState<LibraryListing | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [compressionProgress, setCompressionProgress] = useState<JobProgress | null>(null);
+  const [compressionError, setCompressionError] = useState<string | null>(null);
+  const [compressingFileId, setCompressingFileId] = useState<string | null>(null);
   const [menuId, setMenuId] = useState<string | null>(null);
   const [optionalName, setOptionalName] = useState('');
   const [folderModal, setFolderModal] = useState(false);
@@ -41,13 +53,16 @@ export function LibraryPage() {
   const [cinemaModal, setCinemaModal] = useState(false);
   const [cinemaFileId, setCinemaFileId] = useState('');
   const [cinemaFileType, setCinemaFileType] = useState('video');
+  const [cinemaPublished, setCinemaPublished] = useState(false);
   const [cinemaTitle, setCinemaTitle] = useState('');
   const [cinemaDesc, setCinemaDesc] = useState('');
   const [coverType, setCoverType] = useState<'frame' | 'upload'>('frame');
   const [coverSecond, setCoverSecond] = useState('0');
   const [coverFile, setCoverFile] = useState<File | null>(null);
   const [vttOptions, setVttOptions] = useState<VttListItem[]>([]);
-  const [subs, setSubs] = useState<Record<string, string>>({});
+  const [subs, setSubs] = useState<CinemaSubtitleSelection[]>([]);
+  const [cinemaSaveError, setCinemaSaveError] = useState<string | null>(null);
+  const [cinemaSaving, setCinemaSaving] = useState(false);
   const [dragFileId, setDragFileId] = useState<string | null>(null);
   const uploadRef = useRef<HTMLInputElement>(null);
 
@@ -68,7 +83,11 @@ export function LibraryPage() {
   }, [load]);
 
   useEffect(() => {
-    const close = () => setMenuId(null);
+    const close = (event: Event) => {
+      if (!(event.target instanceof Element) || !event.target.closest('.file-actions')) {
+        setMenuId(null);
+      }
+    };
     document.addEventListener('click', close);
     return () => document.removeEventListener('click', close);
   }, []);
@@ -76,14 +95,48 @@ export function LibraryPage() {
   async function uploadFiles(files: FileList | File[]) {
     const list = Array.from(files);
     if (!list.length) return;
-    for (let i = 0; i < list.length; i++) {
-      const file = list[i];
-      const fd = new FormData();
-      const name = list.length === 1 && optionalName.trim() ? optionalName.trim() : file.name;
-      fd.append('file', file, name);
-      fd.append('folder', path);
-      await uploadMultipartWithProgress(`${apiBase}/api/library/upload`, fd);
+    setError(null);
+    setUploadNotice(null);
+    let usedLocalBackup = false;
+    let storageBackendKnown = true;
+    try {
+      await runBackgroundUpload(
+        list.length === 1 ? list[0].name : `${list.length} fichiers`,
+        async (report) => {
+          const totalBytes = list.reduce((total, file) => total + file.size, 0);
+          let completedBytes = 0;
+          for (let i = 0; i < list.length; i++) {
+            const file = list[i];
+            const name = list.length === 1 ? optionalName.trim() : '';
+            const result = await uploadLibraryFile(
+              file,
+              path,
+              name,
+              (fileProgress, message) => {
+                const loaded = file.size * fileProgress / 100;
+                const pct = totalBytes
+                  ? ((completedBytes + loaded) / totalBytes) * 100
+                  : 0;
+                report(pct, `Fichier ${i + 1}/${list.length} — ${file.name} — ${message}`);
+              },
+            );
+            if (result.storage_backend === 'local') usedLocalBackup = true;
+            if (!result.storage_backend) storageBackendKnown = false;
+            completedBytes += file.size;
+          }
+        },
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Erreur');
+      return;
     }
+    setUploadNotice(
+      usedLocalBackup
+        ? 'Google Cloud indisponible : au moins un fichier a été enregistré dans la sauvegarde locale.'
+        : storageBackendKnown
+          ? 'Tous les fichiers sont enregistrés dans Google Cloud.'
+          : 'Téléversement terminé.',
+    );
     setOptionalName('');
     await load();
   }
@@ -111,6 +164,35 @@ export function LibraryPage() {
     await load();
   }
 
+  async function compressVideo(file: LibraryFile) {
+    if (compressingFileId) return;
+    const confirmed = window.confirm(
+      `Compresser et remplacer « ${file.name} » ? La qualité peut diminuer. ` +
+        'L’original ne sera remplacé que si la compression réussit et produit un fichier plus petit.',
+    );
+    if (!confirmed) return;
+
+    setCompressionError(null);
+    setCompressionProgress(null);
+    setUploadNotice(null);
+    setCompressingFileId(file.id);
+    try {
+      await runJob({
+        endpoint: `/api/library/file/${encodeURIComponent(file.id)}/compress`,
+        formData: new FormData(),
+        downloadName: file.name,
+        startMessage: 'Préparation de la compression vidéo sur le serveur…',
+        onProgress: setCompressionProgress,
+      });
+      setUploadNotice('Vidéo compressée et remplacée par une version plus petite.');
+      await load();
+    } catch (e) {
+      setCompressionError(e instanceof Error ? e.message : 'Échec de la compression vidéo.');
+    } finally {
+      setCompressingFileId(null);
+    }
+  }
+
   async function openCinema(file: LibraryFile) {
     if (!['video', 'text', 'audio'].includes(file.type)) {
       alert('Le Cinéma accepte seulement des vidéos, textes et audios.');
@@ -118,13 +200,19 @@ export function LibraryPage() {
     }
     setCinemaFileId(file.id);
     setCoverFile(null);
+    setCinemaSaveError(null);
     try {
       const meta = await apiJson<CinemaMeta>(`${apiBase}/api/library/file/${file.id}/cinema`);
       setCinemaFileType(meta.file_type || file.type);
-      setCinemaTitle(meta.cinema_title || file.name);
+      setCinemaPublished(Boolean(meta.cinema_public));
+      setCinemaTitle(meta.cinema_title || '');
       setCinemaDesc(meta.cinema_description || '');
       setCoverType(meta.cinema_cover_type === 'upload' ? 'upload' : 'frame');
-      setSubs(meta.cinema_subtitles || {});
+      const savedSubs = Object.entries(meta.cinema_subtitles || {}).map(([language, vttId]) => ({
+        language,
+        vttId,
+      }));
+      setSubs(savedSubs.length ? savedSubs : [{ language: '', vttId: '' }]);
       if ((meta.file_type || file.type) === 'video') {
         const vttData = await apiJson<{ items?: VttListItem[]; files?: VttListItem[] }>(
           `${apiBase}/api/library/vtt-list`,
@@ -139,21 +227,64 @@ export function LibraryPage() {
     }
   }
 
+  function updateSubtitleRow(index: number, patch: Partial<CinemaSubtitleSelection>) {
+    setSubs((rows) => rows.map((row, rowIndex) =>
+      rowIndex === index ? { ...row, ...patch } : row,
+    ));
+  }
+
+  function addSubtitleRow() {
+    setSubs((rows) => [...rows, { language: '', vttId: '' }]);
+  }
+
+  function removeSubtitleRow(index: number) {
+    setSubs((rows) => {
+      const next = rows.filter((_, rowIndex) => rowIndex !== index);
+      return next.length ? next : [{ language: '', vttId: '' }];
+    });
+  }
+
   async function saveCinema(publish: boolean) {
+    setCinemaSaveError(null);
+    if (
+      publish &&
+      subs.some((row) => Boolean(row.language) !== Boolean(row.vttId))
+    ) {
+      setCinemaSaveError('Choisissez une langue et un fichier VTT pour chaque ligne commencée.');
+      return;
+    }
+
+    const selectedSubs: Record<string, string> = {};
+    for (const row of subs) {
+      if (row.language && row.vttId) selectedSubs[row.language] = row.vttId;
+    }
     const fd = new FormData();
     fd.append('public', publish ? 'true' : 'false');
     fd.append('title', cinemaTitle);
     fd.append('description', cinemaDesc);
     fd.append('cover_type', coverType);
     fd.append('cover_second', coverSecond);
-    fd.append('subtitles_json', JSON.stringify(subs));
+    fd.append('subtitles_json', JSON.stringify(selectedSubs));
     if (coverType === 'upload' && coverFile) fd.append('cover_file', coverFile);
-    await uploadMultipartWithProgress(
-      `${apiBase}/api/library/file/${cinemaFileId}/cinema`,
-      fd,
-    );
-    setCinemaModal(false);
-    alert(publish ? 'Publié sur le Cinéma.' : 'Retiré du Cinéma.');
+    setCinemaSaving(true);
+    try {
+      await uploadMultipartWithProgress(
+        `${apiBase}/api/library/file/${cinemaFileId}/cinema`,
+        fd,
+      );
+      setCinemaModal(false);
+      alert(
+        publish
+          ? cinemaPublished
+            ? 'Mise à jour enregistrée dans le Cinéma.'
+            : 'Publié sur le Cinéma.'
+          : 'Retiré du Cinéma.',
+      );
+    } catch (e) {
+      setCinemaSaveError(e instanceof Error ? e.message : 'Échec de la publication.');
+    } finally {
+      setCinemaSaving(false);
+    }
   }
 
   async function openItem(file: LibraryFile) {
@@ -252,6 +383,10 @@ export function LibraryPage() {
       </div>
 
       {error ? <div className="message error">{error}</div> : null}
+      {uploadNotice ? <div className="message" role="status">{uploadNotice}</div> : null}
+      {compressionProgress ? (
+        <JobResult progress={compressionProgress} error={compressionError} />
+      ) : null}
 
       <div className="file-list">
         {!data?.folders.length && !data?.files.length ? (
@@ -350,6 +485,8 @@ export function LibraryPage() {
               await load();
             }}
             onCinema={() => void openCinema(file)}
+            onCompress={() => void compressVideo(file)}
+            compressionBusy={!!compressingFileId}
           />
         ))}
       </div>
@@ -390,24 +527,41 @@ export function LibraryPage() {
 
       <Modal
         open={cinemaModal}
-        title="Publier sur le Cinéma"
+        title={cinemaPublished ? 'Modifier le contenu publié dans le Cinéma' : 'Publier sur le Cinéma'}
         onClose={() => setCinemaModal(false)}
         dark
+        wide
         footer={
           <>
-            <Button onClick={() => void saveCinema(true)}>Enregistrer et publier</Button>
-            <Button variant="secondary" onClick={() => void saveCinema(false)}>
+            <Button disabled={cinemaSaving} onClick={() => void saveCinema(true)}>
+              {cinemaPublished ? 'Mettre à jour dans le Cinéma' : 'Enregistrer et publier'}
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={cinemaSaving}
+              onClick={() => void saveCinema(false)}
+            >
               Retirer du Cinéma
             </Button>
-            <Button variant="secondary" onClick={() => setCinemaModal(false)}>
+            <Button variant="secondary" disabled={cinemaSaving} onClick={() => setCinemaModal(false)}>
               Annuler
             </Button>
           </>
         }
       >
+        {cinemaPublished ? (
+          <p className="cinema-subtitle-help">
+            La vidéo déjà dans la Bibliothèque est conservée. Modifier cette fiche ne téléverse pas
+            la vidéo une nouvelle fois.
+          </p>
+        ) : null}
         <label className="field">
-          <span>Titre</span>
-          <input value={cinemaTitle} onChange={(e) => setCinemaTitle(e.target.value)} />
+          <span>Titre affiché dans le Cinéma</span>
+          <input
+            value={cinemaTitle}
+            onChange={(e) => setCinemaTitle(e.target.value)}
+            placeholder="Laissez vide pour utiliser le nom du fichier"
+          />
         </label>
         <label className="field">
           <span>Description</span>
@@ -447,28 +601,75 @@ export function LibraryPage() {
               </label>
             )}
             <div className="panel-title" style={{ marginTop: 16, fontSize: '0.95rem' }}>
-              Sous-titres (VTT par langue)
+              Sous-titres
             </div>
-            {CINEMA_LANG_ROWS.map((lang) => (
-              <label key={lang.code} className="field">
-                <span>{lang.label}</span>
-                <select
-                  value={subs[lang.code] || ''}
-                  onChange={(e) =>
-                    setSubs((prev) => ({ ...prev, [lang.code]: e.target.value }))
-                  }
-                >
-                  <option value="">—</option>
-                  {vttOptions.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ))}
+            <p className="cinema-subtitle-help">
+              Choisissez un fichier VTT et sa langue. Cette langue sera proposée aux spectateurs.
+            </p>
+            <div className="cinema-subtitle-list">
+              {subs.map((row, index) => (
+                <div className="cinema-subtitle-row" key={index}>
+                  <label className="field">
+                    <span>Langue</span>
+                    <select
+                      value={row.language}
+                      onChange={(e) => updateSubtitleRow(index, { language: e.target.value })}
+                    >
+                      <option value="">Choisir une langue</option>
+                      {CINEMA_LANG_ROWS.map((lang) => (
+                        <option
+                          key={lang.code}
+                          value={lang.code}
+                          disabled={subs.some(
+                            (other, otherIndex) =>
+                              otherIndex !== index && other.language === lang.code,
+                          )}
+                        >
+                          {lang.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span>Fichier VTT</span>
+                    <select
+                      value={row.vttId}
+                      onChange={(e) => updateSubtitleRow(index, { vttId: e.target.value })}
+                    >
+                      <option value="">Choisir un fichier VTT</option>
+                      {vttOptions.map((v) => (
+                        <option
+                          key={v.id}
+                          value={v.id}
+                          disabled={subs.some(
+                            (other, otherIndex) =>
+                              otherIndex !== index && other.vttId === v.id,
+                          )}
+                        >
+                          {v.folder ? `${v.folder}/` : ''}{v.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="cinema-subtitle-remove"
+                    onClick={() => removeSubtitleRow(index)}
+                    disabled={subs.length === 1}
+                    aria-label={`Supprimer la ligne de sous-titres ${index + 1}`}
+                  >
+                    <Trash2 size={15} />
+                  </Button>
+                </div>
+              ))}
+            </div>
+            <Button variant="secondary" size="sm" onClick={addSubtitleRow}>
+              <Plus size={15} /> Ajouter des sous-titres
+            </Button>
           </>
         ) : null}
+        {cinemaSaveError ? <div className="message error">{cinemaSaveError}</div> : null}
       </Modal>
     </div>
   );
@@ -559,6 +760,8 @@ function FileRow({
   onRename,
   onDuplicate,
   onCinema,
+  onCompress,
+  compressionBusy,
 }: {
   file: LibraryFile;
   menuOpen: boolean;
@@ -572,6 +775,8 @@ function FileRow({
   onRename: () => void;
   onDuplicate: () => void;
   onCinema: () => void;
+  onCompress: () => void;
+  compressionBusy: boolean;
 }) {
   const icon =
     file.type === 'vtt' ? '📄' : file.type === 'text' ? '📝' : file.type === 'audio' ? '🎵' : '🎬';
@@ -598,6 +803,17 @@ function FileRow({
             <button type="button" className="menu-item-btn" onClick={onCinema}>
               <Film size={14} /> Modifier Cinéma
             </button>
+            {file.type === 'video' && file.name.toLowerCase().endsWith('.mp4') ? (
+              <button
+                type="button"
+                className="menu-item-btn"
+                onClick={onCompress}
+                disabled={compressionBusy}
+              >
+                <Minimize2 size={14} />
+                {compressionBusy ? 'Compression en cours…' : 'Compresser et remplacer'}
+              </button>
+            ) : null}
             <button type="button" className="menu-item-btn" onClick={onRename}>
               <Pencil size={14} /> Renommer
             </button>

@@ -17,9 +17,8 @@ export function AdminPage() {
   const [members, setMembers] = useState<Member[]>([]);
   const [busy, setBusy] = useState(false);
   const [billingBusy, setBillingBusy] = useState(false);
-  const [link, setLink] = useState<string | null>(null);
-  const [verificationLink, setVerificationLink] = useState<string | null>(null);
   const [invited, setInvited] = useState<string | null>(null);
+  const [verificationSent, setVerificationSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadMembers = useCallback(async () => {
@@ -58,8 +57,6 @@ export function AdminPage() {
 
   async function invite() {
     setError(null);
-    setLink(null);
-    setVerificationLink(null);
     setInvited(null);
     if (!email.trim()) {
       setError('Saisissez une adresse e-mail.');
@@ -71,15 +68,14 @@ export function AdminPage() {
       fd.append('email', email.trim());
       const data = await apiJson<{
         email?: string;
-        password_reset_link?: string;
-        email_verification_link?: string | null;
+        email_sent?: boolean;
+        verification_sent?: boolean;
       }>(
         `${apiBase}/api/admin/invite`,
         { method: 'POST', body: fd },
       );
       setInvited(data.email || email.trim());
-      setLink(data.password_reset_link || '');
-      setVerificationLink(data.email_verification_link || null);
+      setVerificationSent(data.verification_sent === true);
       setEmail('');
       await loadMembers();
     } catch (e) {
@@ -225,24 +221,8 @@ export function AdminPage() {
           ) : null}
           {invited ? (
             <div className="message">
-              <b>Utilisateur :</b> {invited}
-              <div style={{ marginTop: 8 }}>
-                <b>Lien pour définir son mot de passe :</b>
-              </div>
-              <textarea rows={3} readOnly value={link || ''} style={{ marginTop: 6, width: '100%' }} />
-              {verificationLink ? (
-                <>
-                  <div style={{ marginTop: 8 }}>
-                    <b>Lien pour confirmer son adresse e-mail :</b>
-                  </div>
-                  <textarea
-                    rows={3}
-                    readOnly
-                    value={verificationLink}
-                    style={{ marginTop: 6, width: '100%' }}
-                  />
-                </>
-              ) : null}
+              Un e-mail d’invitation a été envoyé à <b>{invited}</b> avec le lien pour définir le
+              mot de passe{verificationSent ? ' et confirmer l’adresse e-mail.' : '.'}
             </div>
           ) : null}
         </section>

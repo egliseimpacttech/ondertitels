@@ -1,4 +1,4 @@
-"""Translation: DeepL (NL, EN, PT, ES, ZH, FR, SW) with OpenAI fallback; OpenAI for Malgasy/Kikongo/Tshiluba (strong model) and Lingala (lighter)."""
+"""Translation: DeepL (NL, EN, PT, ES, ZH, FR, SW, FI, DE, IT) with OpenAI fallback; OpenAI for Malgasy/Kikongo/Tshiluba (strong model) and Lingala (lighter)."""
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict
@@ -16,6 +16,7 @@ from .config import (
 # Use full gpt-4o-class model + French-unknown-word rule for these targets
 OPENAI_STRONG_AFRICAN_LANGS = frozenset({"mg", "kg", "ts"})
 LINGALA_TRANSLATION_CONCURRENCY = 3
+OPENAI_TRANSLATION_TIMEOUT_SECONDS = 60
 
 # Simple in-memory cache for translations (key: hash of text+lang, value: translated text)
 _translation_cache: Dict[str, str] = {}
@@ -82,7 +83,7 @@ def translate_segments(
         return []
     total = len(texts)
 
-    # Primary: DeepL for NL, EN, PT, ES, ZH, FR, SW (with OpenAI fallback)
+    # Primary: DeepL for NL, EN, PT, ES, ZH, FR, SW, FI, DE, IT (with OpenAI fallback)
     if target_lang in DEEPL_LANGUAGES:
         try:
             return _translate_deepl(texts, target_lang, source_lang, deepl_key, progress_callback, total)
@@ -119,6 +120,9 @@ def _deepl_target_language_code(target_lang: str) -> str:
         "es": "ES",
         "fr": "FR",
         "sw": "SW",
+        "fi": "FI",
+        "de": "DE",
+        "it": "IT",
     }.get(t, (target_lang or "").strip().upper())
 
 
@@ -130,7 +134,7 @@ def _translate_deepl(
     progress_callback=None,
     total: int = 0,
 ) -> list[str]:
-    """DeepL: NL, EN, PT, ES, ZH, FR, SW. Use DeepL API language codes."""
+    """DeepL target languages. Use DeepL API language codes."""
     if not api_key:
         raise ValueError("DeepL API key is required but not provided")
 
@@ -187,6 +191,9 @@ def _translate_openai(
         "ts": "Tshiluba",
         "ln": "Lingala",
         "sw": "Swahili",
+        "fi": "Finnish",
+        "de": "German",
+        "it": "Italian",
     }
     target_name = lang_names.get(target_lang, target_lang)
     model = (
@@ -233,7 +240,11 @@ def _translate_openai(
     strong_locked_model: str | None = None
 
     try:
-        client = OpenAI(api_key=api_key)
+        client = OpenAI(
+            api_key=api_key,
+            timeout=OPENAI_TRANSLATION_TIMEOUT_SECONDS,
+            max_retries=1,
+        )
         out: list[str] = []
         n = total or len(texts)
 

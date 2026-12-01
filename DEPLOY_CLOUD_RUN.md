@@ -94,6 +94,23 @@ Churches pay **€20/month, VAT included**, for a **100 GB** library quota. The 
 3. Configure a webhook at `https://YOUR_CLOUD_RUN_URL/api/billing/webhook` for `checkout.session.completed` and `customer.subscription.created`, `customer.subscription.updated`, and `customer.subscription.deleted`.
 4. Ensure the Firebase Authentication project allows email/password sign-up. Church administrators invite members from the in-app Administration page.
 
+#### Automated invitation emails
+
+Invitation emails are sent through Resend and contain Firebase links for setting a password and verifying the recipient's email address.
+
+1. Verify a sender domain in Resend and create an API key.
+2. Store the API key in Secret Manager as `resend-api-key`.
+3. Configure the Cloud Run service with the secret and the verified sender address:
+
+```bash
+gcloud run services update ondertitels \
+  --region europe-west1 \
+  --update-secrets RESEND_API_KEY=resend-api-key:latest \
+  --update-env-vars INVITE_FROM_EMAIL="Ondertitels <no-reply@YOUR_VERIFIED_DOMAIN>"
+```
+
+The sender address must use the verified domain. Do not put the Resend API key in frontend code or commit it.
+
 Example (after adding the secrets to Secret Manager):
 
 ```bash

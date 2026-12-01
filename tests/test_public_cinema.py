@@ -1,0 +1,239 @@
+from io import BytesIO
+
+import pytest
+from starlette.datastructures import UploadFile
+from starlette.requests import Request
+
+from backend import library, main
+
+
+@pytest.fixture
+def local_library(tmp_path, monkeypatch):
+    monkeypatch.setattr(library, "GCS_BUCKET_NAME", "")
+    monkeypatch.setattr(library, "LIBRARY_DIR", tmp_path / "library")
+    monkeypatch.setattr(library, "LIBRARY_INDEX", tmp_path / "library_index.json")
+    monkeypatch.setattr(library, "LIBRARY_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(library, "OUTPUT_DIR", tmp_path / "output")
+    monkeypatch.setattr(library, "_gcs_fallback_reason", None)
+    monkeypatch.setattr(library, "_gcs_client", None)
+    monkeypatch.setattr(library, "_gcs_bucket", None)
+
+
+def test_public_cinema_catalog_contains_only_published_videos_and_linked_subtitles(local_library):
+    with library.tenant_scope("church-a", None):
+        published_video = library.upload_file(b"video", "public.mp4")
+        private_video = library.upload_file(b"private", "private.mp4")
+        published_audio = library.upload_file(b"audio", "public.mp3")
+        published_text = library.upload_file(b"book", "public.txt")
+        subtitles = library.upload_file(
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n",
+            "public-en.vtt",
+        )
+        index = library._load_index()
+        index["files"][published_video["id"]].update(
+            {
+                "cinema_public": True,
+                "cinema_title": "Published sermon",
+                "cinema_subtitles": {"en": subtitles["id"]},
+                "cinema_has_cover": True,
+                "cinema_updated_at": 1_700_000_000.123,
+            }
+        )
+        index["files"][published_audio["id"]]["cinema_public"] = True
+        index["files"][published_text["id"]]["cinema_public"] = True
+        library._save_index(index)
+        token = library.get_or_create_cinema_share_token()
+
+    rows = main._public_cinema_video_rows("church-a", token)
+
+    assert [row["id"] for row in rows] == [published_video["id"]]
+    assert rows[0]["title"] == "Published sermon"
+    assert rows[0]["cover_url"] == (
+        f"/api/public/cinema/church-a/{token}/cover/{published_video['id']}?v=1700000000123"
+    )
+    assert rows[0]["languages"] == [{"code": "en", "name": "English"}]
+    assert "vtt_id" not in rows[0]["languages"][0]
+    assert main._public_cinema_vtt_text("church-a", token, published_video["id"], "en") == (
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n"
+    )
+    with pytest.raises(main.HTTPException) as exc_info:
+        main._public_cinema_vtt_text("church-a", token, private_video["id"], "en")
+    assert exc_info.value.status_code == 404
+    with pytest.raises(main.HTTPException) as exc_info:
+        main._public_cinema_video_rows("church-a", "invalid-token")
+    assert exc_info.value.status_code == 404
+
+    with library.tenant_scope("church-a", None):
+        assert library.get_file_entry(private_video["id"]).get("cinema_public") is not True
+
+
+def test_list_cinema_cover_ids_reads_local_covers_in_one_directory_listing(local_library):
+    with library.tenant_scope("church-a", None):
+        cover_dir = library._tenant_library_dir() / "covers"
+        cover_dir.mkdir(parents=True)
+        (cover_dir / "cinema_video-1.jpg").write_bytes(b"cover")
+        (cover_dir / "other-image.jpg").write_bytes(b"other")
+
+        assert library.list_cinema_cover_ids() == {"video-1"}
+
+
+def test_legacy_cinema_cover_lookup_is_batched(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        library,
+        "list_cinema_cover_ids",
+        lambda: calls.append("list") or {"video-1"},
+    )
+    index = {
+        "files": {
+            "video-1": {"cinema_public": True, "type": "video"},
+            "video-2": {"cinema_public": True, "type": "video"},
+        }
+    }
+
+    assert main._cinema_cover_ids_for_index(index) == {"video-1"}
+    assert calls == ["list"]
+
+
+def test_cinema_catalog_row_uses_batched_cover_ids_without_gcs_checks(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "_cinema_cover_jpg_path", lambda _file_id: tmp_path / "missing.jpg")
+    monkeypatch.setattr(
+        library,
+        "cinema_cover_exists_on_gcs",
+        lambda _file_id: pytest.fail("catalog row must not check GCS per file"),
+    )
+
+    row = main._cinema_catalog_row(
+        "video-1",
+        {
+            "cinema_public": True,
+            "type": "video",
+            "name": "sermon.mp4",
+            "cinema_updated_at": 1_700_000_000.123,
+        },
+        {"video-1"},
+    )
+
+    assert row is not None
+    assert row["cover_url"] == "/api/cinema/cover/video-1?v=1700000000123"
+
+
+@pytest.mark.asyncio
+async def test_cinema_update_with_uploaded_cover_does_not_download_video(monkeypatch, tmp_path):
+    entries = {
+        "video-1": {"type": "video", "name": "sermon.mp4"},
+        "vtt-nl": {"type": "vtt"},
+        "vtt-fr": {"type": "vtt"},
+    }
+    saved = {}
+    cover_path = tmp_path / "cinema_cover_video-1.jpg"
+    monkeypatch.setattr(main, "_require_cinema_publisher", lambda _request: "publisher")
+    monkeypatch.setattr(library, "get_file_entry", lambda file_id: entries.get(file_id))
+    monkeypatch.setattr(
+        library,
+        "get_file_path",
+        lambda _file_id: pytest.fail("uploaded-cover update must not download the video"),
+    )
+    monkeypatch.setattr(main, "_cinema_cover_jpg_path", lambda _file_id: cover_path)
+    monkeypatch.setattr(library, "upload_cinema_cover_from_path", lambda *_args: None)
+    monkeypatch.setattr(
+        library,
+        "set_cinema_metadata",
+        lambda _file_id, **metadata: saved.update(metadata) or True,
+    )
+
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": []})
+    result = await main.set_library_file_cinema(
+        request,
+        "video-1",
+        public="true",
+        title="Sermon",
+        description="",
+        cover_type="upload",
+        cover_second="0",
+        subtitles_json='{"nl":"vtt-nl","fr":"vtt-fr"}',
+        cover_file=UploadFile(filename="cover.jpg", file=BytesIO(b"cover")),
+    )
+
+    assert result == {"success": True, "cinema_public": True}
+    assert saved["subtitles"] == {"nl": "vtt-nl", "fr": "vtt-fr"}
+    assert cover_path.read_bytes() == b"cover"
+
+
+@pytest.mark.asyncio
+async def test_cinema_watch_page_does_not_load_video_before_playback(monkeypatch):
+    monkeypatch.setattr(
+        library,
+        "get_file_entry",
+        lambda _file_id: {
+            "type": "video",
+            "name": "sermon.mp4",
+            "cinema_public": True,
+            "cinema_subtitles": {},
+        },
+    )
+    monkeypatch.setattr(
+        library,
+        "get_file",
+        lambda _file_id: pytest.fail("the watch page must not read the entire video"),
+    )
+    monkeypatch.setattr(library, "is_gcs_active", lambda: False)
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/cinema/watch/video-1",
+            "query_string": b"token=test-token",
+            "headers": [],
+        }
+    )
+    response = await main.watch_video_with_subtitles(request, "video-1", lang="none")
+
+    assert response.status_code == 200
+    assert b'<source src="/api/cinema/video/video-1?token=test-token"' in response.body
+
+
+def test_signed_gcs_url_uses_refreshed_credentials_service_account(monkeypatch):
+    class Credentials:
+        token = "access-token"
+        service_account_email = "runtime@example.iam.gserviceaccount.com"
+
+        def refresh(self, _request):
+            pass
+
+    class Blob:
+        def __init__(self):
+            self.calls = []
+
+        def exists(self):
+            return True
+
+        def generate_signed_url(self, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                raise ValueError("Credentials do not contain a private key")
+            return "https://storage.example/signed"
+
+    class Bucket:
+        def __init__(self):
+            self.blob_instance = Blob()
+
+        def blob(self, _name):
+            return self.blob_instance
+
+    credentials = Credentials()
+    bucket = Bucket()
+    monkeypatch.setattr(main, "_get_gcs_bucket", lambda: bucket)
+    monkeypatch.setattr(main.google.auth, "default", lambda **_kwargs: (credentials, None))
+    monkeypatch.setattr(
+        main,
+        "_metadata_service_account_email",
+        lambda: pytest.fail("refreshed credentials already include the service account email"),
+    )
+
+    signed_url = main._signed_gcs_get_url("churches/church-a/files/video-1")
+
+    assert signed_url == "https://storage.example/signed"
+    assert bucket.blob_instance.calls[1]["service_account_email"] == credentials.service_account_email
+    assert bucket.blob_instance.calls[1]["access_token"] == credentials.token

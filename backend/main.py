@@ -1,8 +1,10 @@
 """FastAPI app: upload audio/video → transcribe → translate → VTT download + video player."""
 import asyncio
+from contextlib import contextmanager
 import html
 import json
 import logging
+import math
 import mimetypes
 import re
 import subprocess
@@ -59,6 +61,12 @@ from backend.vtt_parser import parse_vtt, parse_vtt_content
 from backend import library
 from backend import burn
 from backend import billing, tenants
+from backend.email_service import (
+    EmailConfigurationError,
+    EmailDeliveryError,
+    send_invitation_email,
+    validate_invitation_email_config,
+)
 
 app = FastAPI(title="Automatic Subtitles", version="0.1.0")
 logger = logging.getLogger("ondertitels")
@@ -200,6 +208,10 @@ async def _firebase_auth_middleware(request: Request, call_next):
     
     # Allow health checks without authentication
     if path in ("/health", "/api/health", "/api/billing/webhook"):
+        return await call_next(request)
+
+    # Public Cinema routes are read-only and validate their tenant-scoped share token.
+    if request.method == "GET" and path.startswith("/api/public/cinema/"):
         return await call_next(request)
     
     if path.startswith("/api/"):
@@ -362,6 +374,14 @@ def _metadata_service_account_email() -> str | None:
     except Exception:
         return None
 
+
+def _signing_service_account_email(credentials) -> str | None:
+    email = getattr(credentials, "service_account_email", None)
+    if email and email != "default":
+        return email
+    return _metadata_service_account_email()
+
+
 # ---- Rate limiting ----
 def _client_ip(request: Request) -> str:
     """
@@ -411,6 +431,8 @@ async def _storage_limit_handler(request: Request, exc: library.StorageLimitExce
 
 # In-memory progress per job: { job_id: { progress, message, done, error?, eta_seconds? } }
 job_progress: dict[str, dict] = {}
+_active_library_compressions: set[str] = set()
+_active_library_compressions_lock = threading.Lock()
 _LOCAL_JOBS_DIR = config.OUTPUT_DIR / "jobs"
 _LOCAL_JOBS_DIR.mkdir(exist_ok=True)
 _RESTART_JOB_ERROR = "Le serveur a redémarré. Relancez la tâche."
@@ -693,7 +715,17 @@ def _cinema_item_is_public(file_id: str, allowed_types: tuple[str, ...] | None =
     return t in allowed_types
 
 
-def _cinema_catalog_row(file_id: str, finfo: dict) -> dict | None:
+def _cinema_cover_ids_for_index(index: dict) -> set[str]:
+    needs_legacy_cover_lookup = any(
+        finfo.get("cinema_public")
+        and finfo.get("type") in ("video", "text", "audio")
+        and finfo.get("cinema_has_cover") is None
+        for finfo in index.get("files", {}).values()
+    )
+    return library.list_cinema_cover_ids() if needs_legacy_cover_lookup else set()
+
+
+def _cinema_catalog_row(file_id: str, finfo: dict, cover_ids: set[str]) -> dict | None:
     if not finfo.get("cinema_public"):
         return None
     t = finfo.get("type")
@@ -721,18 +753,19 @@ def _cinema_catalog_row(file_id: str, finfo: dict) -> dict | None:
     has_cover = (
         bool(finfo.get("cinema_has_cover"))
         or cover_path.exists()
-        or library.cinema_cover_exists_on_gcs(file_id)
+        or file_id in cover_ids
     )
     kind = "video" if t == "video" else ("ebook" if t == "text" else "audio")
+    updated_at = float(finfo.get("cinema_updated_at") or 0)
     return {
         "id": file_id,
         "kind": kind,
         "name": name,
         "title": title,
         "description": desc,
-        "cover_url": f"/api/cinema/cover/{file_id}" if has_cover else None,
+        "cover_url": f"/api/cinema/cover/{file_id}?v={int(updated_at * 1000)}" if has_cover else None,
         "languages": languages if t == "video" else [],
-        "updated_at": float(finfo.get("cinema_updated_at") or 0),
+        "updated_at": updated_at,
     }
 
 
@@ -746,6 +779,58 @@ def _cinema_vtt_allowed(vtt_id: str) -> bool:
         if vtt_id in subs.values():
             return True
     return False
+
+
+@contextmanager
+def _public_cinema_scope(tenant_id: str, token: str):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", tenant_id):
+        raise HTTPException(404, "Cinema link is unavailable.")
+    with library.tenant_scope(tenant_id, None):
+        if not library.cinema_share_token_is_valid(token):
+            raise HTTPException(404, "Cinema link is unavailable.")
+        yield
+
+
+def _public_cinema_video_rows(tenant_id: str, token: str) -> list[dict]:
+    with _public_cinema_scope(tenant_id, token):
+        index = library._load_index()
+        cover_ids = _cinema_cover_ids_for_index(index)
+        videos = []
+        for file_id, finfo in index.get("files", {}).items():
+            row = _cinema_catalog_row(file_id, finfo, cover_ids)
+            if not row or row["kind"] != "video":
+                continue
+            row["cover_url"] = (
+                f"/api/public/cinema/{tenant_id}/{token}/cover/{file_id}"
+                f"?v={int(float(row.get('updated_at') or 0) * 1000)}"
+                if row["cover_url"]
+                else None
+            )
+            row["languages"] = [
+                {"code": language["code"], "name": language["name"]}
+                for language in row["languages"]
+            ]
+            row.pop("updated_at", None)
+            videos.append(row)
+        videos.sort(key=lambda item: (item.get("title") or item.get("name") or "").lower())
+        return videos
+
+
+def _public_cinema_vtt_text(tenant_id: str, token: str, video_id: str, lang: str) -> str:
+    with _public_cinema_scope(tenant_id, token):
+        entry = library.get_file_entry(video_id)
+        if not entry or not entry.get("cinema_public") or entry.get("type") != "video":
+            raise HTTPException(404, "Subtitles not found.")
+        vtt_id = (entry.get("cinema_subtitles") or {}).get(lang)
+        if not vtt_id:
+            raise HTTPException(404, "Subtitles not found.")
+        result = library.get_file(vtt_id)
+        if not result:
+            raise HTTPException(404, "Subtitles not found.")
+        data, filename = result
+        if not filename.lower().endswith(".vtt"):
+            raise HTTPException(404, "Subtitles not found.")
+    return data.decode("utf-8", errors="replace")
 
 
 def _estimate_transcription_seconds(file_path: Path) -> int:
@@ -797,9 +882,13 @@ def _signed_gcs_get_url(blob_name: str, expires_seconds: int = 1800) -> str:
             raise
         creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
         creds.refresh(GoogleAuthRequest())
-        sa_email = _metadata_service_account_email()
+        sa_email = _signing_service_account_email(creds)
         if not sa_email:
-            raise HTTPException(500, "Could not sign GCS URL: missing service account email.")
+            raise HTTPException(
+                500,
+                "Could not sign GCS URL: service account email unavailable. "
+                "Attach a service account to Cloud Run.",
+            )
         return blob.generate_signed_url(
             version="v4",
             expiration=expires_seconds,
@@ -1711,7 +1800,7 @@ async def gcs_upload_url(
 
             creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
             creds.refresh(GoogleAuthRequest())
-            sa_email = _metadata_service_account_email()
+            sa_email = _signing_service_account_email(creds)
             if not sa_email:
                 raise HTTPException(
                     500,
@@ -1763,6 +1852,7 @@ async def gcs_resumable_session(
             content_type=content_type or "application/octet-stream",
             origin=request.headers.get("origin"),
         )
+        library.reset_gcs_fallback()
         return {"session_url": session_url, "object_name": object_name}
     except HTTPException:
         raise
@@ -2978,6 +3068,33 @@ async def download_burned_video(job_id: str):
 
 # ============ CINEMA API ============
 
+@app.get("/api/cinema/share-link")
+async def get_cinema_share_link(request: Request):
+    _require_admin(request)
+    tenant_id = getattr(request.state, "tenant_id", None)
+    if not tenant_id:
+        raise HTTPException(403, "Cinema sharing is unavailable for this account.")
+    return {"tenant_id": tenant_id, "token": library.get_cinema_share_token()}
+
+
+@app.post("/api/cinema/share-link")
+async def create_cinema_share_link(request: Request):
+    _require_admin(request)
+    tenant_id = getattr(request.state, "tenant_id", None)
+    if not tenant_id:
+        raise HTTPException(403, "Cinema sharing is unavailable for this account.")
+    return {"tenant_id": tenant_id, "token": library.get_or_create_cinema_share_token()}
+
+
+@app.delete("/api/cinema/share-link")
+async def revoke_cinema_share_link(request: Request):
+    _require_admin(request)
+    tenant_id = getattr(request.state, "tenant_id", None)
+    if not tenant_id:
+        raise HTTPException(403, "Cinema sharing is unavailable for this account.")
+    return {"success": library.revoke_cinema_share_token()}
+
+
 @app.get("/api/cinema/videos")
 async def get_cinema_videos():
     """
@@ -2985,6 +3102,7 @@ async def get_cinema_videos():
     """
     try:
         index = library._load_index()
+        cover_ids = _cinema_cover_ids_for_index(index)
         videos = []
         for file_id, finfo in index.get("files", {}).items():
             if finfo.get("type") != "video":
@@ -3008,7 +3126,7 @@ async def get_cinema_videos():
             has_cover = (
                 bool(finfo.get("cinema_has_cover"))
                 or cover_path.exists()
-                or library.cinema_cover_exists_on_gcs(file_id)
+                or file_id in cover_ids
             )
             videos.append({
                 "id": file_id,
@@ -3016,11 +3134,19 @@ async def get_cinema_videos():
                 "title": title,
                 "description": desc,
                 "size": finfo.get("size", 0),
-                "cover_url": f"/api/cinema/cover/{file_id}" if has_cover else None,
+                "cover_url": (
+                    f"/api/cinema/cover/{file_id}"
+                    f"?v={int(float(finfo.get('cinema_updated_at') or 0) * 1000)}"
+                    if has_cover
+                    else None
+                ),
                 "languages": languages,
             })
         videos.sort(key=lambda x: (x.get("title") or x.get("name") or "").lower())
-        return {"videos": videos}
+        return JSONResponse(
+            {"videos": videos},
+            headers={"Cache-Control": "no-store"},
+        )
     except Exception as e:
         logger.error(f"Failed to get cinema videos: {e}")
         raise HTTPException(500, "Failed to load cinema videos")
@@ -3031,11 +3157,12 @@ async def get_cinema_catalog():
     """Netflix-style catalog: featured (most recently updated) + videos, ebooks (.txt), audios."""
     try:
         index = library._load_index()
+        cover_ids = _cinema_cover_ids_for_index(index)
         videos: list[dict] = []
         ebooks: list[dict] = []
         audios: list[dict] = []
         for fid, finfo in index.get("files", {}).items():
-            row = _cinema_catalog_row(fid, finfo)
+            row = _cinema_catalog_row(fid, finfo, cover_ids)
             if not row:
                 continue
             if row["kind"] == "video":
@@ -3058,10 +3185,109 @@ async def get_cinema_catalog():
         if all_rows:
             featured = max(all_rows, key=lambda x: (float(x.get("updated_at") or 0), x["id"]))
 
-        return {"featured": featured, "videos": videos, "ebooks": ebooks, "audios": audios}
+        return JSONResponse(
+            {"featured": featured, "videos": videos, "ebooks": ebooks, "audios": audios},
+            headers={"Cache-Control": "no-store"},
+        )
     except Exception as e:
         logger.error("Failed to get cinema catalog: %s", e)
         raise HTTPException(500, "Failed to load cinema catalog")
+
+
+@app.get("/api/public/cinema/{tenant_id}/{token}/catalog")
+@_api_limit("60/minute")
+async def get_public_cinema_catalog(request: Request, tenant_id: str, token: str):
+    videos = _public_cinema_video_rows(tenant_id, token)
+    return JSONResponse(
+        {"videos": videos},
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
+@app.get("/api/public/cinema/{tenant_id}/{token}/video/{video_id}")
+@_api_limit("120/minute")
+async def stream_public_cinema_video(
+    request: Request,
+    tenant_id: str,
+    token: str,
+    video_id: str,
+):
+    with _public_cinema_scope(tenant_id, token):
+        if not _cinema_item_is_public(video_id, ("video",)):
+            raise HTTPException(404, "Video not found.")
+        if library.is_gcs_active():
+            url = _signed_gcs_get_url(
+                library.file_storage_blob_name(video_id),
+                expires_seconds=1800,
+            )
+            return RedirectResponse(
+                url=url,
+                status_code=307,
+                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+            )
+        result = library.get_file_path(video_id)
+        if not result:
+            raise HTTPException(404, "Video not found.")
+        file_path, filename = result
+    suffix = Path(filename).suffix.lower()
+    media_type = {
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
+        ".mkv": "video/x-matroska",
+    }.get(suffix, "application/octet-stream")
+    return FileResponse(
+        path=file_path,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+
+
+@app.get("/api/public/cinema/{tenant_id}/{token}/vtt/{video_id}/{lang}")
+@_api_limit("120/minute")
+async def get_public_cinema_vtt(
+    request: Request,
+    tenant_id: str,
+    token: str,
+    video_id: str,
+    lang: str,
+):
+    return PlainTextResponse(
+        _public_cinema_vtt_text(tenant_id, token, video_id, lang),
+        media_type="text/vtt",
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
+@app.get("/api/public/cinema/{tenant_id}/{token}/cover/{video_id}")
+@_api_limit("120/minute")
+async def get_public_cinema_cover(
+    request: Request,
+    tenant_id: str,
+    token: str,
+    video_id: str,
+):
+    with _public_cinema_scope(tenant_id, token):
+        if not _cinema_item_is_public(video_id, ("video",)):
+            raise HTTPException(404, "Cover not found.")
+        path = _cinema_cover_jpg_path(video_id)
+        if path.exists():
+            return FileResponse(
+                path,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+            )
+        data = library.download_cinema_cover_bytes(video_id)
+        if not data:
+            raise HTTPException(404, "Cover not found.")
+    return Response(
+        content=data,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
 
 
 @app.get("/api/cinema/video/{video_id}")
@@ -3174,14 +3400,12 @@ async def watch_video_with_subtitles(request: Request, video_id: str, lang: str 
     """
     Cinema HTML player. Pass ?token=<Firebase idToken> so <video>/<track> can load (?token= on media URLs).
     """
-    video_result = library.get_file(video_id)
-    if not video_result:
-        raise HTTPException(404, "Video not found")
-
-    video_data, video_name = video_result
     entry = library.get_file_entry(video_id) or {}
+    if not entry:
+        raise HTTPException(404, "Video not found")
     if not entry.get("cinema_public") or entry.get("type") != "video":
         raise HTTPException(404, "Video not found")
+    video_name = entry.get("name") or "video"
 
     subs = entry.get("cinema_subtitles") or {}
     token = (request.query_params.get("token") or "").strip()
@@ -3805,13 +4029,16 @@ async def stripe_webhook(request: Request):
 @_api_limit("10/minute")
 async def admin_invite_user(request: Request, email: str = Form(...)):
     """
-    Option 2: admin creates accounts and shares a password-reset link.
-    Returns a password reset link that the admin can send to the user.
+    Create the account and send Firebase password and verification links by email.
     """
     _require_admin(request)
     target_email = (email or "").strip().lower()
     if not target_email or "@" not in target_email:
         raise HTTPException(400, "Invalid email.")
+    try:
+        validate_invitation_email_config()
+    except EmailConfigurationError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
     try:
         try:
@@ -3836,10 +4063,22 @@ async def admin_invite_user(request: Request, email: str = Form(...)):
             if invited_user.email_verified
             else firebase_auth.generate_email_verification_link(target_email)
         )
+        try:
+            await asyncio.to_thread(
+                send_invitation_email,
+                target_email,
+                link,
+                verification_link,
+            )
+        except EmailConfigurationError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except EmailDeliveryError as exc:
+            logger.warning("Invitation email delivery failed: %s", exc)
+            raise HTTPException(502, str(exc)) from exc
         return {
             "email": target_email,
-            "password_reset_link": link,
-            "email_verification_link": verification_link,
+            "email_sent": True,
+            "verification_sent": verification_link is not None,
         }
     except HTTPException:
         raise
@@ -3904,10 +4143,18 @@ async def get_cinema_cover(video_id: str):
         raise HTTPException(404, "Cover not found")
     path = _cinema_cover_jpg_path(video_id)
     if path.exists():
-        return FileResponse(path, media_type="image/jpeg")
+        return FileResponse(
+            path,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
     data = library.download_cinema_cover_bytes(video_id)
     if data:
-        return Response(content=data, media_type="image/jpeg")
+        return Response(
+            content=data,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
     raise HTTPException(404, "Cover not found")
 
 
@@ -3933,10 +4180,7 @@ async def set_library_file_cinema(
     if not entry or entry.get("type") not in ("video", "text", "audio"):
         raise HTTPException(404, "File not found")
     ftype = entry.get("type")
-    path_result = library.get_file_path(file_id)
-    if not path_result:
-        raise HTTPException(404, "File missing on storage")
-    media_path, media_name = path_result
+    media_name = entry.get("name") or "Video"
 
     is_public = str(public).lower() in ("1", "true", "yes", "on")
     try:
@@ -3969,6 +4213,10 @@ async def set_library_file_cinema(
             ct = "frame"
         if is_public:
             if ct == "frame":
+                path_result = library.get_file_path(file_id)
+                if not path_result:
+                    raise HTTPException(404, "File missing on storage")
+                media_path, _ = path_result
                 _extract_cinema_cover_from_video(media_path, file_id, sec)
             else:
                 if cover_file and cover_file.filename:
@@ -4004,7 +4252,8 @@ async def set_library_file_cinema(
             try:
                 library.upload_cinema_cover_from_path(file_id, cover_path)
             except Exception as e:
-                logger.warning("Cinema cover upload to GCS failed: %s", e)
+                logger.exception("Cinema cover upload failed")
+                raise HTTPException(502, "Could not save the Cinema cover image.") from e
         if not has_cov:
             has_cov = library.cinema_cover_exists_on_gcs(file_id)
     else:
@@ -4149,8 +4398,236 @@ async def upload_to_library(
             except Exception:
                 pass
 
-    data = await file.read()
-    return library.upload_file(data, desired_name, folder)
+    return await asyncio.to_thread(
+        library.upload_file_from_file,
+        file.file,
+        desired_name,
+        folder,
+    )
+
+
+def _run_library_video_compression(job_id: str, file_id: str) -> None:
+    source_path: Path | None = None
+    output_path: Path | None = None
+    source_is_temporary = False
+    try:
+        file_info = library.get_file_entry(file_id)
+        if not file_info or file_info.get("type") != "video":
+            raise FileNotFoundError("Video not found in the library.")
+
+        if library.is_gcs_active():
+            blob_info = library.get_file_blob_for_processing(file_id)
+            if not blob_info:
+                raise FileNotFoundError("Video not found in Google Cloud Storage.")
+            blob, file_info = blob_info
+            expected_size = int(blob.size or file_info.get("size", 0) or 0)
+            required_space = expected_size * 2
+            free_space = shutil.disk_usage(config.UPLOAD_DIR).free
+            if free_space < required_space:
+                required_gb = required_space / (1024 ** 3)
+                raise RuntimeError(
+                    f"Compression requires about {required_gb:.1f} GB of free server disk space."
+                )
+            source_path = config.UPLOAD_DIR / f"{job_id}_source.mp4"
+            source_is_temporary = True
+            _download_blob_with_progress(
+                blob,
+                source_path,
+                job_id,
+                start_percent=2,
+                end_percent=25,
+                label="Téléchargement de la vidéo depuis Google Cloud…",
+            )
+        else:
+            result = library.get_file_path(file_id)
+            if not result:
+                raise FileNotFoundError("Video file is missing from library storage.")
+            source_path, _ = result
+            free_space = shutil.disk_usage(source_path.parent).free
+            if free_space < source_path.stat().st_size:
+                required_gb = source_path.stat().st_size / (1024 ** 3)
+                raise RuntimeError(
+                    f"Compression requires about {required_gb:.1f} GB of free disk space."
+                )
+            set_job_progress(job_id, {
+                "progress": 25,
+                "message": "Source video ready.",
+                "done": False,
+                "error": None,
+                "eta_seconds": None,
+            })
+
+        if source_path is None:
+            raise RuntimeError("Could not locate the source video.")
+
+        original_size = source_path.stat().st_size
+        probe = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(source_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        if probe.returncode != 0:
+            detail = (probe.stderr or "").strip().splitlines()
+            raise RuntimeError(
+                f"Could not inspect video duration: {detail[-1] if detail else 'ffprobe failed.'}"
+            )
+        duration = float((probe.stdout or "").strip())
+        if not math.isfinite(duration) or duration <= 0:
+            raise RuntimeError("Could not determine the video duration.")
+
+        output_path = source_path.with_name(f"{job_id}_compressed.mp4")
+        command = [
+            "ffmpeg", "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-i", str(source_path),
+            "-map", "0:v:0",
+            "-map", "0:a?",
+            "-map_metadata", "0",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "27",
+            "-threads", "2",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "96k",
+            "-movflags", "+faststart",
+            "-nostats",
+            "-progress", "pipe:1",
+            "-stats_period", "1",
+            str(output_path),
+        ]
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        if process.stdout is None:
+            raise RuntimeError("Could not read FFmpeg progress.")
+
+        last_output: list[str] = []
+        last_progress = 25
+        try:
+            for line in process.stdout:
+                line = line.strip()
+                if line.startswith("out_time_ms="):
+                    try:
+                        seconds = int(line.partition("=")[2]) / 1_000_000
+                    except ValueError:
+                        continue
+                    percent = min(90, 25 + int(65 * min(1.0, seconds / duration)))
+                    if percent > last_progress:
+                        last_progress = percent
+                        set_job_progress(job_id, {
+                            "progress": percent,
+                            "message": f"Compression vidéo… {percent}%",
+                            "done": False,
+                            "error": None,
+                            "eta_seconds": None,
+                        })
+                elif line:
+                    last_output.append(line)
+                    last_output = last_output[-5:]
+            return_code = process.wait()
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait()
+            process.stdout.close()
+
+        if return_code != 0:
+            detail = last_output[-1] if last_output else "FFmpeg failed."
+            raise RuntimeError(f"Video compression failed: {detail}")
+        if not output_path.is_file():
+            raise RuntimeError("FFmpeg did not create the compressed video.")
+
+        compressed_size = output_path.stat().st_size
+        if compressed_size <= 0 or compressed_size >= original_size:
+            raise RuntimeError(
+                "The compressed video was not smaller; the original was kept unchanged."
+            )
+
+        set_job_progress(job_id, {
+            "progress": 95,
+            "message": "Enregistrement de la vidéo compressée…",
+            "done": False,
+            "error": None,
+            "eta_seconds": None,
+        })
+        library.replace_file_from_path(file_id, output_path, source_path)
+        saved_percent = round((1 - compressed_size / original_size) * 100)
+        set_job_progress(job_id, {
+            "progress": 100,
+            "message": f"Video replaced successfully; file size reduced by {saved_percent}%.",
+            "done": True,
+            "error": None,
+            "eta_seconds": None,
+        })
+    except Exception as exc:
+        logger.exception("Library video compression job %s failed.", job_id)
+        set_job_progress(job_id, {
+            "progress": job_progress.get(job_id, {}).get("progress", 0),
+            "message": str(exc),
+            "done": True,
+            "error": str(exc),
+            "eta_seconds": None,
+        })
+    finally:
+        if source_is_temporary and source_path is not None:
+            try:
+                source_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove temporary video source for job %s.", job_id)
+        if output_path is not None:
+            try:
+                output_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove temporary compressed video for job %s.", job_id)
+        with _active_library_compressions_lock:
+            _active_library_compressions.discard(file_id)
+
+
+@app.post("/api/library/file/{file_id}/compress")
+async def compress_library_video(file_id: str):
+    file_info = library.get_file_entry(file_id)
+    if not file_info:
+        raise HTTPException(404, "Video not found.")
+    if file_info.get("type") != "video" or Path(file_info.get("name", "")).suffix.lower() != ".mp4":
+        raise HTTPException(400, "Only MP4 videos can be compressed.")
+
+    with _active_library_compressions_lock:
+        if _active_library_compressions:
+            raise HTTPException(409, "Another video is already being compressed.")
+        _active_library_compressions.add(file_id)
+
+    job_id = str(uuid.uuid4())
+    set_job_progress(job_id, {
+        "progress": 0,
+        "message": "Préparation de la compression…",
+        "done": False,
+        "error": None,
+        "eta_seconds": None,
+    })
+    try:
+        asyncio.create_task(asyncio.to_thread(_run_library_video_compression, job_id, file_id))
+    except Exception:
+        with _active_library_compressions_lock:
+            _active_library_compressions.discard(file_id)
+        raise
+    return {"job_id": job_id, "status_url": f"/api/status/{job_id}"}
 
 
 @app.post("/api/youtube-to-library")
@@ -4204,9 +4681,8 @@ async def import_to_library_from_gcs(
     folder: str = Form(""),
     filename: str = Form(""),
 ):
-    """Import a file from GCS into the library."""
+    """Import a file from GCS into the library, preferring a server-side GCS copy."""
     _require_tenant_processing_object(request, object_name)
-    temp_path: Path | None = None
     try:
         bucket = _get_gcs_bucket()
         blob = bucket.blob(object_name)
@@ -4228,30 +4704,18 @@ async def import_to_library_from_gcs(
         else:
             desired_name = source_name
 
-        # Download to a temp file first to avoid loading large videos into memory.
-        temp_path = config.UPLOAD_DIR / f"{uuid.uuid4()}_library_import{source_suffix}"
-        blob.download_to_filename(str(temp_path))
-        result = library.upload_file_from_path(temp_path, desired_name, folder)
-
-        # Best effort cleanup: uploaded object no longer needed once imported.
-        try:
-            blob.delete()
-        except Exception:
-            pass
-
-        return result
+        return await asyncio.to_thread(
+            library.import_gcs_object,
+            object_name,
+            desired_name,
+            folder,
+        )
     except HTTPException:
         raise
     except GoogleAPIError as e:
         raise HTTPException(500, f"GCS error: {e}")
     except Exception as e:
         raise HTTPException(500, f"Could not import file from storage: {e}")
-    finally:
-        if temp_path is not None:
-            try:
-                temp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
 
 
 @app.get("/api/library/file/{file_id}")
@@ -4424,6 +4888,13 @@ async def serve_frontend_administration():
 async def serve_frontend_cinema():
     """Frontend route used by the Cinema back button."""
     return await _serve_frontend_shell()
+
+
+@app.get("/share/cinema/{tenant_id}/{token}", include_in_schema=False)
+async def serve_public_cinema(tenant_id: str, token: str):
+    response = await _serve_frontend_shell()
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @app.get("/design.css", include_in_schema=False)

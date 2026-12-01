@@ -5,6 +5,7 @@ import { AuthPage } from '@/pages/AuthPage';
 import { HomePage } from '@/pages/HomePage';
 import { LiveTranslatePage } from '@/pages/LiveTranslatePage';
 import { CinemaPage } from '@/pages/CinemaPage';
+import { PublicCinemaPage } from '@/pages/PublicCinemaPage';
 import { WorkspacePage } from '@/pages/WorkspacePage';
 import { LibraryPage } from '@/pages/LibraryPage';
 import { AdminPage } from '@/pages/AdminPage';
@@ -111,6 +112,20 @@ function ProtectedApp() {
 }
 
 export default function App() {
+  const location = useLocation();
+  const publicCinemaMatch = location.pathname.match(
+    /^\/share\/cinema\/([^/]+)\/([^/]+)\/?$/,
+  );
+  if (publicCinemaMatch) {
+    return (
+      <PublicCinemaPage
+        key={location.pathname}
+        tenantId={publicCinemaMatch[1]}
+        token={publicCinemaMatch[2]}
+      />
+    );
+  }
+
   return (
     <AuthProvider>
       <ProtectedApp />

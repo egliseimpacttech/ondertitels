@@ -138,6 +138,9 @@
               <label><input type="checkbox" name="lang" value="pt"> Portugais</label>
               <label><input type="checkbox" name="lang" value="zh"> Chinois</label>
               <label><input type="checkbox" name="lang" value="sw"> Swahili</label>
+              <label><input type="checkbox" name="lang" value="fi"> Finnois</label>
+              <label><input type="checkbox" name="lang" value="de"> Allemand</label>
+              <label><input type="checkbox" name="lang" value="it"> Italien</label>
             </div>
           </fieldset>
           <button type="submit" id="translateBtn">Traduire</button>
@@ -171,6 +174,9 @@
               <label><input type="radio" name="ttsLang" value="pt"> Portugais</label>
               <label><input type="radio" name="ttsLang" value="zh"> Chinois</label>
               <label><input type="radio" name="ttsLang" value="sw"> Swahili</label>
+              <label><input type="radio" name="ttsLang" value="fi"> Finnois</label>
+              <label><input type="radio" name="ttsLang" value="de"> Allemand</label>
+              <label><input type="radio" name="ttsLang" value="it"> Italien</label>
             </div>
           </fieldset>
           <button type="submit" id="ttsBtn">Générer l'audio</button>
@@ -337,8 +343,8 @@
       <h3 style="margin-top:0;">Publier sur le Cinéma</h3>
       <input type="hidden" id="cinemaPublishFileId" value="">
       <input type="hidden" id="cinemaPublishFileType" value="video">
-      <label>Titre
-        <input type="text" id="cinemaPublishTitle" placeholder="Titre">
+      <label>Titre affiché dans le Cinéma
+        <input type="text" id="cinemaPublishTitle" placeholder="Laissez vide pour utiliser le nom du fichier">
       </label>
       <label>Description
         <textarea id="cinemaPublishDesc" rows="4" placeholder="Description (facultatif)"></textarea>
@@ -356,7 +362,8 @@
         <input type="file" id="cinemaCoverFile" accept="image/*">
       </label>
       <div id="cinemaSubtitleSection">
-        <div class="section-header" style="margin-top:16px;font-size:0.95rem;">Sous-titres (VTT par langue)</div>
+        <div class="section-header" style="margin-top:16px;font-size:0.95rem;">Sous-titres</div>
+        <p>Choisissez un fichier VTT et sa langue. Cette langue sera proposée aux spectateurs.</p>
         <div id="cinemaSubtitleRows"></div>
       </div>
       <div class="modal-actions" style="flex-wrap:wrap;">

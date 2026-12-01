@@ -61,6 +61,7 @@ export interface CinemaCatalog {
 
 export interface CinemaMeta {
   file_type?: string;
+  cinema_public?: boolean;
   cinema_title?: string;
   cinema_description?: string;
   cinema_cover_type?: string;
@@ -71,6 +72,7 @@ export interface CinemaMeta {
 export interface VttListItem {
   id: string;
   name: string;
+  folder?: string;
   path?: string;
 }
 

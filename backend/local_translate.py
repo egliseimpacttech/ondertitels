@@ -20,6 +20,9 @@ _NLLB_CODES = {
     "sw": "swh_Latn",
     "ln": "lin_Latn",
     "mg": "plt_Latn",
+    "fi": "fin_Latn",
+    "de": "deu_Latn",
+    "it": "ita_Latn",
 }
 
 _LANG_NAMES = {
@@ -34,6 +37,9 @@ _LANG_NAMES = {
     "kg": "Kikongo",
     "ts": "Tshiluba",
     "ln": "Lingala",
+    "fi": "Finnish",
+    "de": "German",
+    "it": "Italian",
 }
 
 _nllb_pipe = None

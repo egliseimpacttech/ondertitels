@@ -3,6 +3,16 @@ import { ensureIdToken } from '@/lib/firebase';
 import { apiBase, apiFetch, apiJson } from '@/lib/api';
 import type { CinemaCatalog, CinemaItem } from '@/types';
 import { Button } from '@/components/ui/Button';
+import { useAuth } from '@/context/AuthContext';
+
+type CinemaShareLink = {
+  tenant_id: string;
+  token: string | null;
+};
+
+function cinemaShareUrl(tenantId: string, token: string) {
+  return `${window.location.origin}/share/cinema/${encodeURIComponent(tenantId)}/${encodeURIComponent(token)}`;
+}
 
 async function loadCoverUrl(coverPath?: string): Promise<string | null> {
   if (!coverPath) return null;
@@ -40,11 +50,36 @@ function CinemaThumb({ item }: { item: CinemaItem }) {
 }
 
 export function CinemaPage() {
+  const { isAdmin } = useAuth();
   const [catalog, setCatalog] = useState<CinemaCatalog | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [featuredId, setFeaturedId] = useState('');
   const [lang, setLang] = useState('nl');
   const [heroCover, setHeroCover] = useState<string | null>(null);
+  const [shareUrl, setShareUrl] = useState('');
+  const [shareMessage, setShareMessage] = useState('');
+  const [shareError, setShareError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isAdmin) {
+      setShareUrl('');
+      return;
+    }
+
+    let active = true;
+    void apiJson<CinemaShareLink>(`${apiBase}/api/cinema/share-link`)
+      .then(({ tenant_id, token }) => {
+        if (active && token) setShareUrl(cinemaShareUrl(tenant_id, token));
+      })
+      .catch((cause: unknown) => {
+        if (active) {
+          setShareError(cause instanceof Error ? cause.message : 'Impossible de charger le lien.');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAdmin]);
 
   const load = useCallback(async () => {
     setError(null);
@@ -128,14 +163,84 @@ export function CinemaPage() {
     window.location.href = `${apiBase}/api/cinema/watch/${encodeURIComponent(item.id)}?${q.toString()}`;
   }
 
+  async function copyPublicLink() {
+    setShareError(null);
+    setShareMessage('');
+    try {
+      const { tenant_id, token } = await apiJson<CinemaShareLink>(
+        `${apiBase}/api/cinema/share-link`,
+        { method: 'POST' },
+      );
+      if (!token) throw new Error('Impossible de créer le lien public.');
+      const url = cinemaShareUrl(tenant_id, token);
+      setShareUrl(url);
+      try {
+        await navigator.clipboard.writeText(url);
+        setShareMessage('Lien copié. Toute personne qui le possède peut regarder les vidéos publiées.');
+      } catch {
+        setShareMessage('Lien prêt : copiez-le depuis le champ ci-dessous.');
+      }
+    } catch (cause) {
+      setShareError(cause instanceof Error ? cause.message : 'Impossible de créer le lien public.');
+    }
+  }
+
+  async function revokePublicLink() {
+    if (!window.confirm('Désactiver ce lien public ? Les anciens liens ne fonctionneront plus.')) {
+      return;
+    }
+    setShareError(null);
+    setShareMessage('');
+    try {
+      await apiJson(`${apiBase}/api/cinema/share-link`, { method: 'DELETE' });
+      setShareUrl('');
+      setShareMessage('Lien public désactivé.');
+    } catch (cause) {
+      setShareError(cause instanceof Error ? cause.message : 'Impossible de désactiver le lien.');
+    }
+  }
+
   const videos = catalog?.videos || [];
   const ebooks = catalog?.ebooks || [];
   const audios = catalog?.audios || [];
 
   return (
     <div className="page page--cinema">
+      {isAdmin ? (
+        <section className="cinema-share-panel">
+          <div>
+            <h2>Partager le Cinéma</h2>
+            <p>Le lien donne accès uniquement aux vidéos publiées et à leurs sous-titres.</p>
+            <p>Quiconque possède ce lien peut le transmettre et regarder ces vidéos.</p>
+          </div>
+          <div className="cinema-share-actions">
+            <Button variant="secondary" size="sm" onClick={() => void copyPublicLink()}>
+              Copier le lien public
+            </Button>
+            {shareUrl ? (
+              <Button variant="danger" size="sm" onClick={() => void revokePublicLink()}>
+                Désactiver le lien
+              </Button>
+            ) : null}
+          </div>
+          {shareUrl ? (
+            <input
+              className="cinema-share-url"
+              type="text"
+              readOnly
+              value={shareUrl}
+              onFocus={(event) => event.currentTarget.select()}
+              aria-label="Lien public du Cinéma"
+            />
+          ) : null}
+          {shareMessage ? <p className="cinema-share-message" role="status">{shareMessage}</p> : null}
+          {shareError ? <div className="message error">{shareError}</div> : null}
+        </section>
+      ) : null}
       {error ? <div className="message error" style={{ margin: 24 }}>{error}</div> : null}
-      {!catalog && !error ? <div className="empty-msg">Chargement du Cinéma…</div> : null}
+      {!catalog && !error ? (
+        <div className="empty-msg cinema-loading">Chargement du Cinéma…</div>
+      ) : null}
 
       {featured ? (
         <section className="cinema-hero">

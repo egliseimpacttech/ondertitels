@@ -1,6 +1,14 @@
 # tests/test_config.py
 import pytest
-from backend.config import validate_config, ELEVENLABS_API_KEY, DEEPL_API_KEY, OPENAI_API_KEY
+from backend.config import (
+    validate_config,
+    ELEVENLABS_API_KEY,
+    DEEPL_API_KEY,
+    OPENAI_API_KEY,
+    DEEPL_LANGUAGES,
+    TARGET_LANGUAGES,
+)
+from backend.translation import _deepl_target_language_code
 
 #heel dit is om te voorkomen dat een lang proces gaande is, en pas op het einde te weten komen dat iets niet goed is
 def test_config_validation():
@@ -18,6 +26,14 @@ def test_api_keys_loaded():
     #minstens een van de vertaal APIS is beschikbaar 
     has_translation = bool(DEEPL_API_KEY or OPENAI_API_KEY)
     assert has_translation, "At least one translation API key should be set"
+
+
+def test_deepl_supported_languages_include_finnish_german_italian():
+    assert {"fi", "de", "it"} <= DEEPL_LANGUAGES
+    assert {"fi", "de", "it"} <= set(TARGET_LANGUAGES)
+    assert _deepl_target_language_code("fi") == "FI"
+    assert _deepl_target_language_code("de") == "DE"
+    assert _deepl_target_language_code("it") == "IT"
 
 
 # tests/test_translation.py

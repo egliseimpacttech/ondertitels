@@ -811,9 +811,12 @@ body.library-active .menu-item.active {
 .cinema-modal-dark input[type="number"],
 .cinema-modal-dark textarea,
 .cinema-modal-dark select { width: 100%; margin-top: 4px; box-sizing: border-box; }
-.cinema-modal-dark .sub-row { margin-top: 10px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.cinema-modal-dark .sub-row span { min-width: 100px; }
-.cinema-modal-dark .sub-row select { flex: 1; min-width: 200px; }
+.cinema-modal-dark .sub-row { margin-top: 10px; display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+.cinema-modal-dark .sub-row label { flex: 1; min-width: 200px; }
+.cinema-modal-dark .sub-row span { display: block; min-width: 0; }
+.cinema-modal-dark .sub-row select { min-width: 200px; }
+.cinema-modal-dark .cinema-subtitle-add { margin-top: 10px; }
+.cinema-modal-dark .cinema-subtitle-remove { align-self: end; }
 #cinemaDetailCover img { max-width: 100%; border-radius: 8px; display: block; }
 .cinema-detail-media-wrap {
   position: relative;

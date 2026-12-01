@@ -145,7 +145,6 @@ import {
       const res = await fetch(sessionUrl, {
         method: 'PUT',
         headers: {
-          'Content-Length': '0',
           'Content-Range': 'bytes */' + totalSize,
         },
       });
@@ -466,21 +465,18 @@ import {
         return;
       }
       adminInviteBtn.disabled = true;
-      adminInviteResult.innerHTML = '<div class="message">Génération du lien…</div>';
+      adminInviteResult.innerHTML = '<div class="message">Envoi de l’invitation par e-mail…</div>';
       try {
         const fd = new FormData();
         fd.append('email', email);
         const res = await apiFetch(apiBase + '/api/admin/invite', { method: 'POST', body: fd });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || res.statusText || 'Invitation échouée');
-        const link = data.password_reset_link || '';
+        const verificationText = data.verification_sent
+          ? ' et confirmer son adresse e-mail'
+          : '';
         adminInviteResult.innerHTML =
-          '<div class="message">'
-          + '<div><b>Utilisateur :</b> ' + (data.email || email) + '</div>'
-          + '<div style="margin-top:8px;"><b>Lien de réinitialisation du mot de passe :</b></div>'
-          + '<textarea rows="3" readonly style="margin-top:6px;">' + link + '</textarea>'
-          + '<div class="file-source-info">Copiez ce lien et envoyez-le à l’utilisateur. Il définit son mot de passe puis se connecte avec e-mail et mot de passe.</div>'
-          + '</div>';
+          '<div class="message">L’e-mail d’invitation a été envoyé. La personne recevra le lien pour définir son mot de passe' + verificationText + '.</div>';
       } catch (e) {
         const msg = e && e.message ? String(e.message) : 'Invitation échouée';
         adminInviteResult.innerHTML = '<div class="message error">' + msg + '</div>';
@@ -882,39 +878,63 @@ import {
         try {
           await yieldForPaint();
           const desiredName = (homeUploadFilename && homeUploadFilename.value ? homeUploadFilename.value : '').trim();
-          const host = (window.location.hostname || '').toLowerCase();
-          const isLocalHost = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
           const MAX_DIRECT_UPLOAD_MB = 25;
-          const isLarge = !isLocalHost && (homeUploadSelectedFile.size || 0) > MAX_DIRECT_UPLOAD_MB * 1024 * 1024;
+          const isLarge = (homeUploadSelectedFile.size || 0) > MAX_DIRECT_UPLOAD_MB * 1024 * 1024;
 
           let data = null;
           if (isLarge) {
-            if (msgEl) msgEl.textContent = 'Demande d’URL de stockage…';
-            const contentType = homeUploadSelectedFile.type || 'application/octet-stream';
-            const urlForm = new FormData();
-            urlForm.append('filename', homeUploadSelectedFile.name);
-            urlForm.append('content_type', contentType);
-            const initData = await createResumableSession(homeUploadSelectedFile.name, contentType);
+            let directUploadError = null;
+            try {
+              if (msgEl) msgEl.textContent = 'Préparation de l’envoi direct vers Google Cloud…';
+              const contentType = homeUploadSelectedFile.type || 'application/octet-stream';
+              const initData = await createResumableSession(homeUploadSelectedFile.name, contentType);
 
-            await uploadToSignedUrl(initData.session_url, contentType, homeUploadSelectedFile, (loaded, total) => {
-              const pct = total ? Math.max(1, Math.min(95, Math.round((loaded / total) * 95))) : 1;
-              if (fillEl) fillEl.style.width = pct + '%';
-              if (msgEl) msgEl.textContent = 'Téléversement de la vidéo… ' + pct + '%';
-            }, (state) => {
-              if (!msgEl) return;
-              if (state === 'paused') msgEl.textContent = 'Connexion perdue. Téléversement en pause, nouvelle tentative…';
-              if (state === 'resuming') msgEl.textContent = 'Connexion rétablie. Téléversement repris…';
-            });
+              await uploadToSignedUrl(initData.session_url, contentType, homeUploadSelectedFile, (loaded, total) => {
+                const pct = total ? Math.max(1, Math.min(95, Math.round((loaded / total) * 95))) : 1;
+                if (fillEl) fillEl.style.width = pct + '%';
+                if (msgEl) msgEl.textContent = 'Téléversement vers Google Cloud… ' + pct + '%';
+              }, (state) => {
+                if (!msgEl) return;
+                if (state === 'paused') msgEl.textContent = 'Connexion perdue. Téléversement en pause, nouvelle tentative…';
+                if (state === 'resuming') msgEl.textContent = 'Connexion rétablie. Téléversement repris…';
+              });
 
-            if (fillEl) fillEl.style.width = '97%';
-            if (msgEl) msgEl.textContent = 'Import vers la bibliothèque…';
-            const importForm = new FormData();
-            importForm.append('object_name', initData.object_name);
-            importForm.append('folder', '');
-            if (desiredName) importForm.append('filename', desiredName);
-            const importRes = await apiFetch(apiBase + '/api/library/import-gcs', { method: 'POST', body: importForm });
-            data = await importRes.json().catch(() => ({}));
-            if (!importRes.ok) throw new Error(data.detail || ('Import échoué : ' + importRes.status));
+              if (fillEl) fillEl.style.width = '97%';
+              if (msgEl) msgEl.textContent = 'Enregistrement dans la bibliothèque Google Cloud…';
+              const importForm = new FormData();
+              importForm.append('object_name', initData.object_name);
+              importForm.append('folder', '');
+              if (desiredName) importForm.append('filename', desiredName);
+              const importRes = await apiFetch(apiBase + '/api/library/import-gcs', { method: 'POST', body: importForm });
+              data = await importRes.json().catch(() => ({}));
+              if (!importRes.ok) throw new Error(data.detail || ('Import échoué : ' + importRes.status));
+            } catch (err) {
+              directUploadError = err;
+            }
+
+            if (directUploadError) {
+              if (msgEl) msgEl.textContent = 'Échec de l’envoi direct vers Google Cloud. Tentative de sauvegarde de secours…';
+              const formData = new FormData();
+              formData.append('file', homeUploadSelectedFile);
+              formData.append('folder', '');
+              if (desiredName) formData.append('filename', desiredName);
+              try {
+                data = await uploadMultipartWithProgress(apiBase + '/api/library/upload', formData, (loaded, total) => {
+                  const pct = total ? Math.max(1, Math.min(99, Math.round((loaded / total) * 99))) : 1;
+                  if (fillEl) fillEl.style.width = pct + '%';
+                  if (msgEl) {
+                    msgEl.textContent = loaded >= total
+                      ? 'Réception terminée. Enregistrement dans Google Cloud ou la sauvegarde locale…'
+                      : 'Téléversement de secours… ' + pct + '%';
+                  }
+                });
+              } catch (fallbackError) {
+                throw new Error(
+                  'Échec de l’envoi Google Cloud : ' + (directUploadError.message || directUploadError)
+                  + '. La sauvegarde de secours a aussi échoué : ' + (fallbackError.message || fallbackError)
+                );
+              }
+            }
           } else {
             const formData = new FormData();
             formData.append('file', homeUploadSelectedFile);
@@ -928,7 +948,13 @@ import {
           }
 
           if (fillEl) fillEl.style.width = '100%';
-          homeUploadResult.innerHTML = '<div class="message">Enregistré dans la bibliothèque sous <b>' + (data.name || homeUploadSelectedFile.name) + '</b>.</div>';
+          const savedName = data.name || homeUploadSelectedFile.name;
+          const successMessage = data.storage_backend === 'gcs'
+            ? 'Enregistré dans Google Cloud sous '
+            : (data.storage_backend === 'local'
+              ? 'Google Cloud indisponible. Enregistré dans la sauvegarde locale sous '
+              : 'Enregistré dans la bibliothèque sous ');
+          homeUploadResult.innerHTML = '<div class="message">' + successMessage + '<b>' + savedName + '</b>.</div>';
           homeUploadSelectedFile = null;
           homeUploadInput.value = '';
           homeUploadInfo.textContent = 'Aucun fichier sélectionné';
@@ -1580,7 +1606,128 @@ import {
       ['nl', 'Néerlandais'], ['en', 'Anglais'], ['es', 'Espagnol'], ['fr', 'Français'],
       ['mg', 'Malgache'], ['kg', 'Kikongo'], ['ts', 'Tshiluba'], ['ln', 'Lingala'],
       ['pt', 'Portugais'], ['zh', 'Chinois'], ['sw', 'Swahili'],
+      ['fi', 'Finnois'], ['de', 'Allemand'], ['it', 'Italien'],
     ];
+    function getCinemaSubtitleSelections(rowsElement) {
+      return Array.from(rowsElement.querySelectorAll('.sub-row')).map((row) => ({
+        language: row.querySelector('[data-subtitle-language]').value,
+        vttId: row.querySelector('[data-subtitle-file]').value,
+      }));
+    }
+
+    function syncCinemaSubtitleOptions(rowsElement) {
+      const rows = Array.from(rowsElement.querySelectorAll('.sub-row'));
+      for (const [field, selector] of [
+        ['language', '[data-subtitle-language]'],
+        ['vttId', '[data-subtitle-file]'],
+      ]) {
+        const selects = rows.map((row) => row.querySelector(selector));
+        selects.forEach((select) => {
+          const used = new Set(
+            selects
+              .filter((other) => other !== select)
+              .map((other) => other.value)
+              .filter(Boolean),
+          );
+          Array.from(select.options).forEach((option) => {
+            option.disabled = Boolean(option.value && used.has(option.value));
+          });
+        });
+      }
+    }
+
+    function renderCinemaSubtitleRows(rowsElement, selections, vttItems) {
+      rowsElement.innerHTML = '';
+      const rows = selections.length ? selections : [{ language: '', vttId: '' }];
+      rows.forEach((selection, index) => {
+        const row = document.createElement('div');
+        row.className = 'sub-row';
+
+        const languageSelect = document.createElement('select');
+        languageSelect.setAttribute('data-subtitle-language', '');
+        languageSelect.setAttribute('aria-label', 'Langue des sous-titres');
+        const emptyLanguage = document.createElement('option');
+        emptyLanguage.value = '';
+        emptyLanguage.textContent = 'Choisir une langue';
+        languageSelect.appendChild(emptyLanguage);
+        for (const [code, label] of CINEMA_LANG_ROWS) {
+          const option = document.createElement('option');
+          option.value = code;
+          option.textContent = label;
+          languageSelect.appendChild(option);
+        }
+        if (selection.language && !CINEMA_LANG_ROWS.some(([code]) => code === selection.language)) {
+          const option = document.createElement('option');
+          option.value = selection.language;
+          option.textContent = selection.language.toUpperCase();
+          languageSelect.appendChild(option);
+        }
+        languageSelect.value = selection.language || '';
+
+        const vttSelect = document.createElement('select');
+        vttSelect.setAttribute('data-subtitle-file', '');
+        vttSelect.setAttribute('aria-label', 'Fichier de sous-titres VTT');
+        const emptyFile = document.createElement('option');
+        emptyFile.value = '';
+        emptyFile.textContent = 'Choisir un fichier VTT';
+        vttSelect.appendChild(emptyFile);
+        for (const item of vttItems) {
+          const option = document.createElement('option');
+          option.value = item.id;
+          option.textContent = (item.folder ? item.folder + '/' : '') + item.name;
+          vttSelect.appendChild(option);
+        }
+        if (selection.vttId && !vttItems.some((item) => item.id === selection.vttId)) {
+          const option = document.createElement('option');
+          option.value = selection.vttId;
+          option.textContent = '(fichier manquant) ' + selection.vttId;
+          vttSelect.appendChild(option);
+        }
+        vttSelect.value = selection.vttId || '';
+
+        const languageLabel = document.createElement('label');
+        const languageText = document.createElement('span');
+        languageText.textContent = 'Langue';
+        languageLabel.append(languageText, languageSelect);
+
+        const vttLabel = document.createElement('label');
+        const vttText = document.createElement('span');
+        vttText.textContent = 'Fichier VTT';
+        vttLabel.append(vttText, vttSelect);
+
+        const removeButton = document.createElement('button');
+        removeButton.type = 'button';
+        removeButton.className = 'secondary cinema-subtitle-remove';
+        removeButton.textContent = '−';
+        removeButton.setAttribute('aria-label', 'Supprimer cette ligne de sous-titres');
+        removeButton.disabled = rows.length === 1;
+        removeButton.addEventListener('click', () => {
+          const next = getCinemaSubtitleSelections(rowsElement)
+            .filter((_, rowIndex) => rowIndex !== index);
+          renderCinemaSubtitleRows(rowsElement, next, vttItems);
+        });
+
+        languageSelect.addEventListener('change', () => syncCinemaSubtitleOptions(rowsElement));
+        vttSelect.addEventListener('change', () => syncCinemaSubtitleOptions(rowsElement));
+        row.append(languageLabel, vttLabel, removeButton);
+        rowsElement.appendChild(row);
+      });
+
+      const addButton = document.createElement('button');
+      addButton.type = 'button';
+      addButton.className = 'secondary cinema-subtitle-add';
+      addButton.textContent = '+ Ajouter des sous-titres';
+      addButton.addEventListener('click', () => {
+        renderCinemaSubtitleRows(
+          rowsElement,
+          [...getCinemaSubtitleSelections(rowsElement), { language: '', vttId: '' }],
+          vttItems,
+        );
+      });
+      rowsElement.appendChild(addButton);
+      syncCinemaSubtitleOptions(rowsElement);
+    }
+
     let lastCinemaCatalog = null;
     let lastCinemaAllItems = [];
     let selectedCinemaFeaturedId = '';
@@ -1619,36 +1766,17 @@ import {
         document.getElementById('cinemaPublishTitle').value = metaData.cinema_title || '';
         document.getElementById('cinemaPublishDesc').value = metaData.cinema_description || '';
         const rows = document.getElementById('cinemaSubtitleRows');
-        rows.innerHTML = '';
         if (fileType === 'video') {
           const vttRes = await apiFetch(apiBase + '/api/library/vtt-list');
           const vttData = await vttRes.json().catch(() => ({}));
           if (!vttRes.ok) throw new Error(vttData.detail || 'Impossible de charger la liste des VTT');
           document.getElementById('cinemaCoverType').value = metaData.cinema_cover_type === 'upload' ? 'upload' : 'frame';
           const subs = metaData.cinema_subtitles || {};
-          for (const [code, label] of CINEMA_LANG_ROWS) {
-            const row = document.createElement('div');
-            row.className = 'sub-row';
-            row.innerHTML = '<span>' + label + '</span><select data-lang="' + code + '"><option value="">—</option></select>';
-            const sel = row.querySelector('select');
-            for (const it of (vttData.items || [])) {
-              const opt = document.createElement('option');
-              opt.value = it.id;
-              opt.textContent = (it.folder ? it.folder + '/' : '') + it.name;
-              if (subs[code] === it.id) opt.selected = true;
-              sel.appendChild(opt);
-            }
-            if (subs[code] && !sel.value) {
-              const opt = document.createElement('option');
-              opt.value = subs[code];
-              opt.textContent = '(fichier manquant) ' + subs[code];
-              opt.selected = true;
-              sel.appendChild(opt);
-            }
-            rows.appendChild(row);
-          }
+          const selections = Object.entries(subs).map(([language, vttId]) => ({ language, vttId }));
+          renderCinemaSubtitleRows(rows, selections, vttData.items || []);
         } else {
           subsec.style.display = 'none';
+          document.getElementById('cinemaSubtitleRows').innerHTML = '';
           covSel.innerHTML = '<option value="upload">Téléverser une image (JPEG/PNG)</option>';
           document.getElementById('cinemaCoverType').value = 'upload';
         }
@@ -1670,10 +1798,17 @@ import {
       fd.append('cover_type', ct);
       fd.append('cover_second', document.getElementById('cinemaCoverSecond').value || '0');
       const subs = {};
-      document.querySelectorAll('#cinemaSubtitleRows select').forEach((sel) => {
-        const lang = sel.getAttribute('data-lang');
-        if (sel.value) subs[lang] = sel.value;
+      let incompleteSubtitle = false;
+      document.querySelectorAll('#cinemaSubtitleRows .sub-row').forEach((row) => {
+        const lang = row.querySelector('[data-subtitle-language]').value;
+        const vttId = row.querySelector('[data-subtitle-file]').value;
+        if (Boolean(lang) !== Boolean(vttId)) incompleteSubtitle = true;
+        if (lang && vttId) subs[lang] = vttId;
       });
+      if (incompleteSubtitle) {
+        alert('Choisissez une langue et un fichier VTT pour chaque ligne commencée.');
+        return;
+      }
       fd.append('subtitles_json', JSON.stringify(subs));
       const cf = document.getElementById('cinemaCoverFile').files[0];
       if (ct === 'upload' && cf) fd.append('cover_file', cf);

@@ -7,13 +7,13 @@ from starlette.responses import Response
 from backend import main
 
 
-def _request(path: str) -> Request:
+def _request(path: str, method: str = "GET") -> Request:
     return Request(
         {
             "type": "http",
             "asgi": {"version": "3.0"},
             "http_version": "1.1",
-            "method": "GET",
+            "method": method,
             "scheme": "http",
             "path": path,
             "raw_path": path.encode(),
@@ -23,6 +23,32 @@ def _request(path: str) -> Request:
             "client": ("test", 1234),
         }
     )
+
+
+@pytest.mark.asyncio
+async def test_public_cinema_get_bypasses_firebase_but_write_does_not(monkeypatch):
+    monkeypatch.setattr(main, "_init_firebase", lambda: True)
+    called = False
+
+    async def call_next(request):
+        nonlocal called
+        called = True
+        return Response("ok")
+
+    response = await main._firebase_auth_middleware(
+        _request("/api/public/cinema/church-1/token/catalog"),
+        call_next,
+    )
+    assert response.status_code == 200
+    assert called
+
+    called = False
+    response = await main._firebase_auth_middleware(
+        _request("/api/public/cinema/church-1/token/catalog", method="POST"),
+        call_next,
+    )
+    assert response.status_code == 401
+    assert not called
 
 
 @pytest.mark.asyncio

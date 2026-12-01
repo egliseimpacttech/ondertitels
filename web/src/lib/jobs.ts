@@ -18,6 +18,7 @@ export type RunJobOptions = {
   endpoint: string;
   formData: FormData;
   downloadName: string;
+  startMessage?: string;
   resultUrlSuffix?: string;
   saveMeta?: { inputFileName: string; librarySuffix: string };
   onProgress: (p: JobProgress) => void;
@@ -285,7 +286,7 @@ export async function runJob(opts: RunJobOptions): Promise<void> {
   opts.onProgress({
     phase: 'uploading',
     progress: 0,
-    message: 'Connexion et envoi du fichier… (les gros fichiers peuvent prendre du temps)',
+    message: opts.startMessage || 'Connexion et envoi du fichier… (les gros fichiers peuvent prendre du temps)',
   });
 
   await yieldForPaint();

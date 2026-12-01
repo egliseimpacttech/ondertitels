@@ -1,13 +1,15 @@
 """Library: store and organize files (VTT, MP3, MP4) with folders."""
+import hmac
 import json
 import logging
+import secrets
 import shutil
 import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import BinaryIO, List, Dict, Any, Optional
 
 from google.api_core.exceptions import GoogleAPIError
 from google.auth.exceptions import GoogleAuthError
@@ -29,6 +31,7 @@ _gcs_client: storage.Client | None = None
 _gcs_bucket: storage.Bucket | None = None
 _gcs_fallback_reason: str | None = None
 logger = logging.getLogger("ondertitels.library")
+_CINEMA_SHARE_TOKEN_KEY = "_cinema_share_token"
 
 
 class StorageLimitExceeded(Exception):
@@ -98,6 +101,11 @@ def get_storage_status() -> dict[str, str]:
 
 def is_gcs_active() -> bool:
     return _use_gcs()
+
+
+def reset_gcs_fallback() -> None:
+    global _gcs_fallback_reason
+    _gcs_fallback_reason = None
 
 
 def _local_file_path(file_id: str) -> Path:
@@ -232,6 +240,50 @@ def cinema_cover_exists_on_gcs(file_id: str) -> bool:
         return (_tenant_library_dir() / "covers" / f"cinema_{file_id}.jpg").is_file()
 
 
+def list_cinema_cover_ids() -> set[str]:
+    """List Cinema cover IDs in one storage listing instead of checking each object."""
+    if not _use_gcs():
+        cover_dir = _tenant_library_dir() / "covers"
+        if not cover_dir.is_dir():
+            return set()
+        return {
+            path.name[len("cinema_"):-len(".jpg")]
+            for path in cover_dir.iterdir()
+            if path.is_file()
+            and path.name.startswith("cinema_")
+            and path.name.endswith(".jpg")
+        }
+
+    prefixes = [f"{_tenant_library_prefix()}/covers/cinema_"]
+    if _legacy_ministry_scope():
+        prefixes.append("library/covers/cinema_")
+    try:
+        bucket = _get_bucket()
+        cover_ids = set()
+        for prefix in prefixes:
+            for blob in bucket.list_blobs(prefix=prefix):
+                name = blob.name.rsplit("/", 1)[-1]
+                if name.startswith("cinema_") and name.endswith(".jpg"):
+                    file_id = name[len("cinema_"):-len(".jpg")]
+                    if file_id:
+                        cover_ids.add(file_id)
+        return cover_ids
+    except Exception as exc:
+        if not _is_gcs_error(exc):
+            raise
+        _disable_gcs_fallback(exc)
+        cover_dir = _tenant_library_dir() / "covers"
+        if not cover_dir.is_dir():
+            return set()
+        return {
+            path.name[len("cinema_"):-len(".jpg")]
+            for path in cover_dir.iterdir()
+            if path.is_file()
+            and path.name.startswith("cinema_")
+            and path.name.endswith(".jpg")
+        }
+
+
 def _read_file_bytes(file_id: str) -> bytes | None:
     if _use_gcs():
         try:
@@ -278,6 +330,27 @@ def _write_file_from_path(file_id: str, source_path: Path) -> None:
     folder = _tenant_library_dir()
     folder.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(str(source_path), str(folder / file_id))
+
+
+def _write_file_from_file(file_id: str, source_file: BinaryIO, size: int) -> bool:
+    if _use_gcs():
+        try:
+            _get_bucket().blob(_file_blob_name(file_id)).upload_from_file(
+                source_file,
+                rewind=True,
+                size=size,
+            )
+            return True
+        except Exception as exc:
+            if not _is_gcs_error(exc):
+                raise
+            _disable_gcs_fallback(exc)
+    source_file.seek(0)
+    folder = _tenant_library_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / file_id).open("wb") as destination:
+        shutil.copyfileobj(source_file, destination)
+    return False
 
 
 def _delete_file_storage(file_id: str) -> None:
@@ -525,6 +598,128 @@ def upload_file_from_path(source_path: Path, filename: str, folder_path: str = "
     return {"id": file_id, "name": filename, "type": file_type, "overwritten": False}
 
 
+def upload_file_from_file(source_file: BinaryIO, filename: str, folder_path: str = "", overwrite: bool = True) -> Dict[str, Any]:
+    source_file.seek(0, 2)
+    size = source_file.tell()
+    source_file.seek(0)
+
+    index = _load_index()
+    folder_path = folder_path.strip("/")
+    if overwrite:
+        for existing_id, existing_info in index.get("files", {}).items():
+            if existing_info.get("folder", "") == folder_path and existing_info.get("name") == filename:
+                _ensure_storage_capacity(size - int(existing_info.get("size", 0) or 0))
+                stored_in_gcs = _write_file_from_file(existing_id, source_file, size)
+                existing_info["size"] = size
+                _save_index(index)
+                if stored_in_gcs and not _use_gcs():
+                    _write_file_from_file(existing_id, source_file, size)
+                return {
+                    "id": existing_id,
+                    "name": filename,
+                    "type": existing_info.get("type", "other"),
+                    "overwritten": True,
+                    "storage_backend": "gcs" if stored_in_gcs and _use_gcs() else "local",
+                }
+    _ensure_storage_capacity(size)
+    file_id = str(uuid.uuid4())
+    suffix = Path(filename).suffix.lower()
+    file_type = {".vtt": "vtt", ".txt": "text", ".mp3": "audio", ".mp4": "video", ".wav": "audio", ".m4a": "audio"}.get(suffix, "other")
+    stored_in_gcs = _write_file_from_file(file_id, source_file, size)
+    index.setdefault("files", {})[file_id] = {"name": filename, "type": file_type, "folder": folder_path, "size": size}
+    _save_index(index)
+    if stored_in_gcs and not _use_gcs():
+        _write_file_from_file(file_id, source_file, size)
+    return {
+        "id": file_id,
+        "name": filename,
+        "type": file_type,
+        "overwritten": False,
+        "storage_backend": "gcs" if stored_in_gcs and _use_gcs() else "local",
+    }
+
+
+def import_gcs_object(
+    object_name: str,
+    filename: str,
+    folder_path: str = "",
+    overwrite: bool = True,
+) -> Dict[str, Any]:
+    bucket = _get_bucket()
+    source_blob = bucket.blob(object_name)
+    source_blob.reload()
+    size = int(source_blob.size or 0)
+
+    index = _load_index()
+    folder_path = folder_path.strip("/")
+    existing_id = None
+    existing_info = None
+    if overwrite:
+        for item_id, item_info in index.get("files", {}).items():
+            if item_info.get("folder", "") == folder_path and item_info.get("name") == filename:
+                existing_id = item_id
+                existing_info = item_info
+                break
+
+    if existing_id is not None:
+        file_id = existing_id
+        _ensure_storage_capacity(size - int(existing_info.get("size", 0) or 0))
+        overwritten = True
+    else:
+        file_id = str(uuid.uuid4())
+        _ensure_storage_capacity(size)
+        overwritten = False
+
+    suffix = Path(filename).suffix.lower()
+    file_type = {".vtt": "vtt", ".txt": "text", ".mp3": "audio", ".mp4": "video", ".wav": "audio", ".m4a": "audio"}.get(suffix, "other")
+    file_info = {"name": filename, "type": file_type, "folder": folder_path, "size": size}
+    destination_name = _file_blob_name(file_id)
+    stored_in_gcs = False
+
+    if _use_gcs():
+        try:
+            destination_blob = bucket.blob(destination_name)
+            rewrite_token = None
+            while True:
+                rewrite_token, _, _ = destination_blob.rewrite(
+                    source_blob,
+                    token=rewrite_token,
+                )
+                if rewrite_token is None:
+                    break
+            index.setdefault("files", {})[file_id] = file_info
+            bucket.blob(_index_blob_name()).upload_from_string(
+                json.dumps(index, indent=2, ensure_ascii=False),
+                content_type="application/json; charset=utf-8",
+            )
+            stored_in_gcs = True
+        except Exception as exc:
+            if not _is_gcs_error(exc):
+                raise
+            _disable_gcs_fallback(exc)
+
+    if not stored_in_gcs:
+        folder = _tenant_library_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        source_blob.download_to_filename(str(folder / file_id))
+        index.setdefault("files", {})[file_id] = file_info
+        _save_index(index)
+
+    if stored_in_gcs:
+        try:
+            source_blob.delete()
+        except (GoogleAPIError, GoogleAuthError) as exc:
+            logger.warning("Could not remove temporary GCS upload %s: %s", object_name, exc)
+
+    return {
+        "id": file_id,
+        "name": filename,
+        "type": file_type,
+        "overwritten": overwritten,
+        "storage_backend": "gcs" if stored_in_gcs else "local",
+    }
+
+
 def get_file(file_id: str) -> Optional[tuple]:
     index = _load_index()
     if file_id not in index.get("files", {}):
@@ -563,6 +758,115 @@ def get_file_path(file_id: str) -> Optional[tuple[Path, str]]:
     return file_path, file_info["name"]
 
 
+def get_file_blob_for_processing(file_id: str) -> tuple[storage.Blob, Dict[str, Any]] | None:
+    """Return a GCS blob and its metadata for streamed server-side processing."""
+    was_using_gcs = _use_gcs()
+    index = _load_index()
+    if was_using_gcs and not _use_gcs():
+        raise RuntimeError("Google Cloud Storage became unavailable while loading the library.")
+
+    file_info = index.get("files", {}).get(file_id)
+    if file_info is None or not _use_gcs():
+        return None
+
+    blob_name = file_storage_blob_name(file_id)
+    if not _use_gcs():
+        raise RuntimeError("Google Cloud Storage became unavailable while locating the file.")
+    blob = _get_bucket().blob(blob_name)
+    if not blob.exists():
+        return None
+    blob.reload()
+    return blob, dict(file_info)
+
+
+def replace_file_from_path(
+    file_id: str,
+    source_path: Path,
+    original_path: Path,
+) -> int:
+    """Replace a library file only after its new contents have been produced."""
+    index = _load_index()
+    file_info = index.get("files", {}).get(file_id)
+    if file_info is None:
+        raise FileNotFoundError("File not found in the library.")
+
+    new_size = source_path.stat().st_size
+    old_size = int(file_info.get("size", 0) or 0)
+    _ensure_storage_capacity(new_size - old_size)
+
+    if _use_gcs():
+        blob_name = file_storage_blob_name(file_id)
+        if not _use_gcs():
+            raise RuntimeError("Google Cloud Storage became unavailable; the original was not changed.")
+        blob = _get_bucket().blob(blob_name)
+        try:
+            blob.upload_from_filename(str(source_path), content_type="video/mp4")
+        except Exception as upload_error:
+            try:
+                blob.upload_from_filename(str(original_path), content_type="video/mp4")
+            except Exception as rollback_error:
+                logger.exception("Could not restore the original GCS file after replacement failed.")
+                raise RuntimeError(
+                    "Replacing the video failed, and the original could not be restored automatically."
+                ) from rollback_error
+            raise RuntimeError("Could not replace the GCS video; the original was restored.") from upload_error
+
+        file_info["size"] = new_size
+        try:
+            _get_bucket().blob(_index_blob_name()).upload_from_string(
+                json.dumps(index, indent=2, ensure_ascii=False),
+                content_type="application/json; charset=utf-8",
+            )
+        except Exception as index_error:
+            rollback_errors = []
+            try:
+                blob.upload_from_filename(str(original_path), content_type="video/mp4")
+            except Exception as rollback_error:
+                rollback_errors.append(rollback_error)
+            file_info["size"] = old_size
+            try:
+                _get_bucket().blob(_index_blob_name()).upload_from_string(
+                    json.dumps(index, indent=2, ensure_ascii=False),
+                    content_type="application/json; charset=utf-8",
+                )
+            except Exception as rollback_error:
+                rollback_errors.append(rollback_error)
+            if rollback_errors:
+                logger.error(
+                    "Could not fully restore GCS library state after compression failure: %s",
+                    "; ".join(str(error) for error in rollback_errors),
+                )
+                raise RuntimeError(
+                    "The library update failed and could not be fully rolled back automatically. "
+                    "Do not retry or delete the file until its storage state is checked."
+                ) from rollback_errors[0]
+            raise RuntimeError("The library index could not be updated; the original video was restored.") from index_error
+        return new_size
+
+    target_path = _local_file_path(file_id)
+    file_info["size"] = new_size
+    try:
+        _save_index(index)
+    except Exception:
+        file_info["size"] = old_size
+        raise
+
+    try:
+        source_path.replace(target_path)
+    except Exception as replace_error:
+        file_info["size"] = old_size
+        try:
+            _save_index(index)
+        except Exception as rollback_error:
+            logger.exception("Could not restore local library metadata for %s after compression failure.", file_id)
+            raise RuntimeError(
+                "The video was not replaced, but its library metadata could not be restored automatically."
+            ) from rollback_error
+        raise replace_error
+
+    return new_size
+
+
 def delete_file(file_id: str) -> bool:
     index = _load_index()
     if file_id not in index.get("files", {}):
@@ -597,6 +901,37 @@ def set_cinema_public(file_id: str, is_public: bool) -> bool:
 def get_file_entry(file_id: str) -> Optional[Dict[str, Any]]:
     index = _load_index()
     return index.get("files", {}).get(file_id)
+
+
+def get_cinema_share_token() -> str | None:
+    token = _load_index().get(_CINEMA_SHARE_TOKEN_KEY)
+    return token if isinstance(token, str) and token else None
+
+
+def get_or_create_cinema_share_token() -> str:
+    index = _load_index()
+    token = index.get(_CINEMA_SHARE_TOKEN_KEY)
+    if isinstance(token, str) and token:
+        return token
+
+    token = secrets.token_urlsafe(32)
+    # The tenant index is private; only the admin sharing endpoint returns this bearer token.
+    index[_CINEMA_SHARE_TOKEN_KEY] = token
+    _save_index(index)
+    return token
+
+
+def cinema_share_token_is_valid(candidate: str) -> bool:
+    stored = get_cinema_share_token()
+    return bool(stored and candidate) and hmac.compare_digest(stored, candidate)
+
+
+def revoke_cinema_share_token() -> bool:
+    index = _load_index()
+    if not index.pop(_CINEMA_SHARE_TOKEN_KEY, None):
+        return False
+    _save_index(index)
+    return True
 
 
 def list_all_vtt_files() -> List[Dict[str, Any]]:

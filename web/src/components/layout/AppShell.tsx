@@ -1,7 +1,8 @@
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { useEffect, useId, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Clapperboard,
+  Download,
   FileAudio,
   FolderOpen,
   Languages,
@@ -23,8 +24,15 @@ import {
   subscribeJobProgress,
   type JobProgress,
 } from '@/lib/jobs';
+import { getBackgroundUploads, subscribeBackgroundUploads } from '@/lib/backgroundUploads';
 import { VIEW_PATHS, type AppView } from '@/types';
 import { Button } from '@/components/ui/Button';
+import { Modal } from '@/components/ui/Modal';
+import {
+  getPwaInstallStatus,
+  requestPwaInstall,
+  subscribePwaInstall,
+} from '@/pwa';
 
 const NAV: { view: AppView; label: string; hint: string; icon: typeof Mic2 }[] = [
   { view: 'home', label: 'Accueil', hint: 'Studio & outils', icon: Mic2 },
@@ -55,6 +63,18 @@ export function AppShell({ children, cinemaMode }: { children: ReactNode; cinema
   const { cinemaOnly, isAdmin, signOutUser, user } = useAuth();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [translationProgress, setTranslationProgress] = useState<JobProgress | null>(null);
+  const [installHelpOpen, setInstallHelpOpen] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
+  const installStatus = useSyncExternalStore(
+    subscribePwaInstall,
+    getPwaInstallStatus,
+    () => 'unavailable',
+  );
+  const backgroundUploads = useSyncExternalStore(
+    subscribeBackgroundUploads,
+    getBackgroundUploads,
+    () => [],
+  );
   const navigate = useNavigate();
   const location = useLocation();
   const drawerTitleId = useId();
@@ -111,6 +131,22 @@ export function AppShell({ children, cinemaMode }: { children: ReactNode; cinema
     navigate('/');
   }
 
+  async function handleInstall() {
+    setInstallError(null);
+    if (installStatus !== 'available') {
+      setInstallHelpOpen(true);
+      return;
+    }
+
+    try {
+      const outcome = await requestPwaInstall();
+      if (outcome === null) setInstallHelpOpen(true);
+    } catch {
+      setInstallError("L'installation n'a pas pu être lancée. Utilisez le menu du navigateur.");
+      setInstallHelpOpen(true);
+    }
+  }
+
   return (
     <div className="app-shell">
       <header className="app-header">
@@ -163,6 +199,18 @@ export function AppShell({ children, cinemaMode }: { children: ReactNode; cinema
           </nav>
 
           <div className="header-end">
+            {installStatus !== 'installed' ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="header-install"
+                onClick={() => void handleInstall()}
+              >
+                <Download size={14} />
+                <span>Installer</span>
+              </Button>
+            ) : null}
+
             {user?.email ? (
               <div className="nav-account nav-desktop" title={user.email}>
                 <span className="nav-avatar" aria-hidden>
@@ -196,6 +244,23 @@ export function AppShell({ children, cinemaMode }: { children: ReactNode; cinema
           <NavLink to="/accueil/traduire">Voir le résultat</NavLink>
         </div>
       ) : null}
+      {backgroundUploads.map((upload) => (
+        <div
+          key={upload.id}
+          className="background-job-banner"
+          role="status"
+          aria-live="polite"
+        >
+          <span>
+            {upload.phase === 'uploading'
+              ? `Envoi vers la bibliothèque — ${upload.name} — ${upload.message}`
+              : upload.phase === 'done'
+                ? `${upload.name} — ${upload.message}`
+                : `Échec de l’envoi de ${upload.name} — ${upload.message}`}
+          </span>
+          <NavLink to={VIEW_PATHS.library}>Bibliothèque</NavLink>
+        </div>
+      ))}
 
       <div className={`drawer-root ${drawerOpen ? 'open' : ''}`} aria-hidden={!drawerOpen}>
         <button
@@ -309,6 +374,24 @@ export function AppShell({ children, cinemaMode }: { children: ReactNode; cinema
       </div>
 
       {children}
+
+      <Modal
+        open={installHelpOpen}
+        title="Installer Ondertitels"
+        onClose={() => {
+          setInstallHelpOpen(false);
+          setInstallError(null);
+        }}
+      >
+        {installError ? <div className="message error">{installError}</div> : null}
+        <p>Dans le menu de votre navigateur, choisissez l’option pour installer l’application :</p>
+        <ul>
+          <li>Chrome : « Installer la page comme application ».</li>
+          <li>Edge : « Applications » puis « Installer ce site comme une application ».</li>
+          <li>Safari sur Mac : « Fichier » puis « Ajouter au Dock ».</li>
+        </ul>
+        <p>L’application installée nécessite une connexion Internet pour se connecter, envoyer des fichiers et traduire.</p>
+      </Modal>
     </div>
   );
 }

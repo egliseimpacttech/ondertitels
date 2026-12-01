@@ -32,13 +32,14 @@ Web app to generate **WebVTT subtitles** from sermon audio/video, translate to m
 3. **Multi-language** — One VTT file with all languages as separate lines (stacked within each cue).
 4. **Video player** — In-app player with VTT support in the browser.
 5. **Church workspaces** — Separate church libraries, invited email access, Stripe subscriptions, and storage quotas.
-6. **Desktop installation** — Installable Progressive Web App (PWA) on supported desktop browsers.
+6. **Public Cinema links** — Church admins can share a read-only link to published videos and their subtitles; the link can be revoked.
+7. **Desktop installation** — Installable Progressive Web App (PWA) on supported desktop browsers.
 
 ## Church subscriptions and storage
 
 - Each church registers its workspace; its first account is the church administrator.
 - A paid church subscription costs **€20/month, VAT included**, through Stripe Checkout and has a **100 GB** library quota.
-- The administrator can invite authorized email addresses and manage billing from Administration.
+- The administrator can invite authorized email addresses by email and manage billing from Administration. Invitation emails require a verified sender address and a Resend API key.
 - New accounts must verify their email before they can access a church workspace.
 - `kaat.dbolle@gmail.com` receives the free **Ministère Apostolique Impact** workspace with unlimited storage.
 - Church memberships, roles, and subscription state are stored in Firestore. The designated ministry administrator is mapped directly from the verified `kaat.dbolle@gmail.com` account. Files and library indexes use separate church-specific storage prefixes. The previous shared library remains available to the ministry workspace; its index is merged into the ministry's church-specific index once, which is then the canonical index. The legacy index is retained as a backup.
@@ -55,7 +56,7 @@ Web app to generate **WebVTT subtitles** from sermon audio/video, translate to m
    - `customer.subscription.created`
    - `customer.subscription.updated`
    - `customer.subscription.deleted`
-5. Deploy the site over HTTPS. On supported desktop browsers, use the browser's **Install app** action to install Ondertitels as a desktop PWA. It is not a separate `.exe`/native installer.
+5. Deploy the site over HTTPS. After signing in, use **Installer** in the app or the browser's install action to add Ondertitels as a PWA. Chrome and Edge can open it in a standalone desktop window; Safari on Mac offers **Add to Dock**. This is not a separate `.exe`/native installer, and translation, uploads, and sign-in still require an Internet connection.
 
 ## UI
 
@@ -135,6 +136,8 @@ python backend/main.py
 ```
 Open http://127.0.0.1:8000 (serves `web/dist` if built, else legacy `frontend/`).
 
+`--reload` restarts the backend when source files change and interrupts active background jobs. For long translations, run without it: `uvicorn backend.main:app --port 8000`.
+
 For local subscription testing, use a Stripe test-mode secret and webhook signing secret, and set `APP_BASE_URL` to the local public URL exposed to Stripe CLI. Firestore must also be reachable by the backend service account.
 
 ## Recent Improvements
@@ -172,6 +175,8 @@ ondertitels/
 3. Run from project root: `uvicorn backend.main:app --reload`
    Or: `python -m uvicorn backend.main:app --reload`
 4. Open http://127.0.0.1:8000 — the app serves the frontend and API.
+
+For long-running translations, omit `--reload`; a backend reload stops active translation workers.
 
 ## API keys
 

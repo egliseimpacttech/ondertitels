@@ -3,19 +3,12 @@ import { Upload } from 'lucide-react';
 import { StudioPageShell } from '@/components/studio/StudioPageShell';
 import { Button } from '@/components/ui/Button';
 import { JobResult } from '@/components/ui/JobResult';
-import {
-  apiBase,
-  apiFetch,
-  isLocalHost,
-  uploadMultipartWithProgress,
-} from '@/lib/api';
-import { createResumableSession, uploadResumableWithRetry } from '@/lib/gcs';
-import { useAuth } from '@/context/AuthContext';
 import { yieldForPaint } from '@/lib/filenames';
 import type { JobProgress } from '@/lib/jobs';
+import { runBackgroundUpload } from '@/lib/backgroundUploads';
+import { uploadLibraryFile } from '@/lib/libraryUpload';
 
 export function StudioUploadPage() {
-  const { storageBackend } = useAuth();
   const inputRef = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState('');
@@ -32,42 +25,24 @@ export function StudioUploadPage() {
     setError(null);
     setProgress({ phase: 'uploading', progress: 0, message: 'Démarrage de l’envoi…' });
     try {
-      await yieldForPaint();
-      const desiredName = name.trim();
-      const MAX_DIRECT_UPLOAD_MB = 25;
-      const isLarge =
-        storageBackend === 'gcs' &&
-        !isLocalHost() &&
-        (file.size || 0) > MAX_DIRECT_UPLOAD_MB * 1024 * 1024;
-
-      if (isLarge) {
-        setProgress({ phase: 'uploading', progress: 1, message: 'Demande d’URL de stockage…' });
-        const contentType = file.type || 'application/octet-stream';
-        const initData = await createResumableSession(file.name, contentType);
-        await uploadResumableWithRetry(initData.session_url, file, contentType, (loaded, total) => {
-          const pct = total ? Math.max(1, Math.min(95, Math.round((loaded / total) * 95))) : 1;
-          setProgress({ phase: 'uploading', progress: pct, message: `Téléversement… ${pct}%` });
+      let savedBackend: 'gcs' | 'local' | undefined;
+      await runBackgroundUpload(file.name, async (report) => {
+        await yieldForPaint();
+        const result = await uploadLibraryFile(file, '', name.trim(), (pct, message) => {
+          setProgress({ phase: 'uploading', progress: pct, message });
+          report(pct, message);
         });
-        const importForm = new FormData();
-        importForm.append('object_name', initData.object_name);
-        importForm.append('filename', desiredName || file.name);
-        importForm.append('folder', '');
-        const importRes = await apiFetch(`${apiBase}/api/library/import-gcs`, {
-          method: 'POST',
-          body: importForm,
-        });
-        const data = await importRes.json().catch(() => ({}));
-        if (!importRes.ok) throw new Error(data.detail || 'Import échoué');
-      } else {
-        const formData = new FormData();
-        formData.append('file', file, desiredName || file.name);
-        formData.append('folder', '');
-        await uploadMultipartWithProgress(`${apiBase}/api/library/upload`, formData, (loaded, total) => {
-          const pct = total ? Math.round((loaded / total) * 100) : 0;
-          setProgress({ phase: 'uploading', progress: pct, message: `Téléversement… ${pct}%` });
-        });
-      }
-      setProgress({ phase: 'done', progress: 100, message: 'Fichier envoyé vers la bibliothèque.' });
+        savedBackend = result.storage_backend;
+      });
+      setProgress({
+        phase: 'done',
+        progress: 100,
+        message: savedBackend === 'local'
+          ? 'Google Cloud indisponible : une sauvegarde locale a été utilisée.'
+          : savedBackend === 'gcs'
+            ? 'Fichier enregistré dans Google Cloud.'
+            : 'Fichier envoyé vers la bibliothèque.',
+      });
       setFile(null);
       setName('');
     } catch (e) {

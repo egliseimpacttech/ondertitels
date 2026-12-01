@@ -12,3 +12,19 @@ ondertitels downloaden of in de bib zetten
 -> dan ook een melding krijgen dat het geslaagd is 
 wachtwoord moet zichtbaar zijn met eenoogje
 bij een account aanmaken wordt er een verificatiecode aangemaakt: er moet ook een melding op het scherm komen dat ze een mail zullen sturen 
+
+cd C:\Users\kaatd\OneDrive\Desktop\ondertitels
+.\.venv\Scripts\Activate.ps1
+
+cd web
+npm run build
+cd ..
+
+python -m uvicorn backend.main:app --reload --reload-exclude ".venv" --reload-exclude "web/node_modules" --port 8000
+
+
+
+cd "C:\Users\kaatd\OneDrive\Desktop\ondertitels"
+& ".\.venv\Scripts\python.exe" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+
+https://youtu.be/tn3li_K9Sqc?si=Ey7rI6yFbs660LCc
