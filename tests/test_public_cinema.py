@@ -237,3 +237,10 @@ def test_signed_gcs_url_uses_refreshed_credentials_service_account(monkeypatch):
     assert signed_url == "https://storage.example/signed"
     assert bucket.blob_instance.calls[1]["service_account_email"] == credentials.service_account_email
     assert bucket.blob_instance.calls[1]["access_token"] == credentials.token
+
+
+def test_configured_gcs_signing_service_account_takes_precedence(monkeypatch):
+    configured_email = "runtime@example.iam.gserviceaccount.com"
+    monkeypatch.setattr(main.config, "GCS_SIGNING_SERVICE_ACCOUNT_EMAIL", configured_email)
+
+    assert main._signing_service_account_email(object()) == configured_email

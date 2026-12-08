@@ -376,6 +376,9 @@ def _metadata_service_account_email() -> str | None:
 
 
 def _signing_service_account_email(credentials) -> str | None:
+    configured_email = config.GCS_SIGNING_SERVICE_ACCOUNT_EMAIL
+    if configured_email:
+        return configured_email
     email = getattr(credentials, "service_account_email", None)
     if email and email != "default":
         return email

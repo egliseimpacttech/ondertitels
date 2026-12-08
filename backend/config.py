@@ -110,6 +110,9 @@ validate_config()
 
 # Google Cloud Storage (for large uploads in Cloud Run)
 GCS_BUCKET_NAME = os.getenv("GCS_BUCKET_NAME", "")
+GCS_SIGNING_SERVICE_ACCOUNT_EMAIL = (
+    (os.getenv("GCS_SIGNING_SERVICE_ACCOUNT_EMAIL", "") or "").strip()
+)
 
 # Firebase Authentication (email magic link).
 # Must match the Firebase project used by the web client. If Cloud Run's GCP project

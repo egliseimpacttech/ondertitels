@@ -31,6 +31,23 @@ Roles typically needed:
 - **Signed URL fallback** (IAM signBlob): `roles/iam.serviceAccountTokenCreator` on the runtime service account
 - **Firebase Admin invite endpoint** (`/api/admin/invite`): `roles/firebaseauth.admin` (only needed if you use the Admin screen)
 
+If the backend reports that it cannot find the signing service-account email, configure
+`GCS_SIGNING_SERVICE_ACCOUNT_EMAIL` with the email of the Cloud Run runtime service account:
+
+```bash
+gcloud run services describe ondertitels \
+  --region europe-west1 \
+  --format="value(spec.template.spec.serviceAccountName)"
+
+gcloud run services update ondertitels \
+  --region europe-west1 \
+  --service-account YOUR_RUNTIME_SERVICE_ACCOUNT \
+  --update-env-vars GCS_SIGNING_SERVICE_ACCOUNT_EMAIL=YOUR_RUNTIME_SERVICE_ACCOUNT
+```
+
+Replace `YOUR_RUNTIME_SERVICE_ACCOUNT` with the email returned by the first command. That account
+must have permission to sign blobs and access the GCS bucket.
+
 Enable Firestore in Native mode in the same project (or configure the Firebase project used by the app). Church memberships and Stripe subscription state are stored there; the designated Ministère Apostolique Impact administrator is mapped directly from the verified `kaat.dbolle@gmail.com` account.
 
 ### 3) Create the GCS bucket (if you use large uploads)
