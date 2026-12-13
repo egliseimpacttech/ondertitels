@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { FileSourcePicker } from '@/components/ui/FileSourcePicker';
-import { LibPickerModal } from '@/components/library/LibPickerModal';
+import { LibPickerModal } from '../components/library/LibPickerModal';
 import { Button } from '@/components/ui/Button';
 import { apiBase, apiFetch, apiJson, fetchLibraryFileBlob } from '@/lib/api';
 import { ensureIdToken } from '@/lib/firebase';

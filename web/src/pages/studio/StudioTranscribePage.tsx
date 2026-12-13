@@ -4,7 +4,7 @@ import { StudioPageShell } from '@/components/studio/StudioPageShell';
 import { FileSourcePicker } from '@/components/ui/FileSourcePicker';
 import { Button } from '@/components/ui/Button';
 import { JobResult } from '@/components/ui/JobResult';
-import { LibPickerModal } from '@/components/library/LibPickerModal';
+import { LibPickerModal } from '../../components/library/LibPickerModal';
 import { downloadViaApi, isLocalHost } from '@/lib/api';
 import { createResumableSession, uploadResumableWithRetry } from '@/lib/gcs';
 import { runJob, type JobProgress } from '@/lib/jobs';

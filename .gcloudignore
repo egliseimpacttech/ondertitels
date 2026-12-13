@@ -1,7 +1,7 @@
 # Exclude large/ephemeral folders from Cloud Build source upload
 uploads/
 output/
-library/
+/library/
 
 # Logs / caches
 *.log

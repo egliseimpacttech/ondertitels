@@ -1,6 +1,6 @@
-uploads/
-output/
-library/
+/uploads/
+/output/
+/library/
 __pycache__/
 .venv/
 .git/

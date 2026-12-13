@@ -5,7 +5,7 @@ import { FileSourcePicker } from '@/components/ui/FileSourcePicker';
 import { LangGrid } from '@/components/ui/LangGrid';
 import { Button } from '@/components/ui/Button';
 import { JobResult } from '@/components/ui/JobResult';
-import { LibPickerModal } from '@/components/library/LibPickerModal';
+import { LibPickerModal } from '../../components/library/LibPickerModal';
 import { downloadViaApi } from '@/lib/api';
 import { runJob, type JobProgress } from '@/lib/jobs';
 import { saveJobToLibrary } from '@/lib/studio';
