@@ -8,7 +8,7 @@ type Props = {
   open: boolean;
   filterTypes: string[];
   onClose: () => void;
-  onSelect: (file: { libraryId: string; name: string }) => void;
+  onSelect: (file: LibraryFile) => void;
 };
 
 export function LibPickerModal({ open, filterTypes, onClose, onSelect }: Props) {
@@ -64,7 +64,7 @@ export function LibPickerModal({ open, filterTypes, onClose, onSelect }: Props) 
             disabled={!selected}
             onClick={() => {
               if (!selected) return;
-              onSelect({ libraryId: selected.id, name: selected.name });
+              onSelect({ ...selected, folder: path });
               onClose();
             }}
           >

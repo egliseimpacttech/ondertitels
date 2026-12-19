@@ -6,14 +6,13 @@ import { HomePage } from '@/pages/HomePage';
 import { LiveTranslatePage } from '@/pages/LiveTranslatePage';
 import { CinemaPage } from '@/pages/CinemaPage';
 import { PublicCinemaPage } from '@/pages/PublicCinemaPage';
-import { WorkspacePage } from '@/pages/WorkspacePage';
 import { LibraryPage } from '@/pages/LibraryPage';
 import { AdminPage } from '@/pages/AdminPage';
 import { ChurchSetupPage } from '@/pages/ChurchSetupPage';
 import { StudioUploadPage } from '@/pages/studio/StudioUploadPage';
 import { StudioTranscribePage } from '@/pages/studio/StudioTranscribePage';
 import { StudioTranslatePage } from '@/pages/studio/StudioTranslatePage';
-import { StudioTtsPage } from '@/pages/studio/StudioTtsPage';
+import { StudioDubbingPage } from '@/pages/studio/StudioDubbingPage';
 import { StudioBurnPage } from '@/pages/studio/StudioBurnPage';
 import { Button } from '@/components/ui/Button';
 import { useEffect, useState } from 'react';
@@ -73,7 +72,7 @@ function ProtectedApp() {
     return <Navigate to="/cinema" replace />;
   }
 
-  const cinemaMode = location.pathname.startsWith('/cinema');
+  const cinemaMode = cinemaOnly && location.pathname.startsWith('/cinema');
   const subscriptionInactive =
     church.plan !== 'free' &&
     church.subscription_status !== 'active' &&
@@ -97,11 +96,22 @@ function ProtectedApp() {
           <Route path="/accueil/envoyer" element={<StudioUploadPage />} />
           <Route path="/accueil/transcription" element={<StudioTranscribePage />} />
           <Route path="/accueil/traduire" element={<StudioTranslatePage />} />
-          <Route path="/accueil/voix" element={<StudioTtsPage />} />
+          <Route path="/accueil/audio-doublage" element={<StudioDubbingPage />} />
+          <Route
+            path="/accueil/voix"
+            element={<Navigate to="/accueil/audio-doublage" replace />}
+          />
           <Route path="/accueil/incrustation" element={<StudioBurnPage />} />
           <Route path="/traduction-live" element={<LiveTranslatePage />} />
-          <Route path="/cinema" element={<CinemaPage />} />
-          <Route path="/workspace" element={<WorkspacePage />} />
+          <Route
+            path="/cinema"
+            element={
+              cinemaOnly
+                ? <CinemaPage />
+                : <Navigate to="/bibliotheque?tab=public" replace />
+            }
+          />
+          <Route path="/workspace" element={<Navigate to="/bibliotheque?tab=editor" replace />} />
           <Route path="/bibliotheque" element={<LibraryPage />} />
           <Route path="/administration" element={<AdminPage />} />
           <Route path="*" element={<Navigate to={cinemaOnly ? '/cinema' : '/accueil'} replace />} />
@@ -114,7 +124,7 @@ function ProtectedApp() {
 export default function App() {
   const location = useLocation();
   const publicCinemaMatch = location.pathname.match(
-    /^\/share\/cinema\/([^/]+)\/([^/]+)\/?$/,
+    /^\/share\/cinema\/([^/]+)\/([^/]+)(?:\/watch\/([^/]+))?\/?$/,
   );
   if (publicCinemaMatch) {
     return (
@@ -122,6 +132,7 @@ export default function App() {
         key={location.pathname}
         tenantId={publicCinemaMatch[1]}
         token={publicCinemaMatch[2]}
+        watchVideoId={publicCinemaMatch[3]}
       />
     );
   }

@@ -1,4 +1,5 @@
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from starlette.datastructures import UploadFile
@@ -67,6 +68,64 @@ def test_public_cinema_catalog_contains_only_published_videos_and_linked_subtitl
         assert library.get_file_entry(private_video["id"]).get("cinema_public") is not True
 
 
+def test_public_cinema_catalog_exposes_only_linked_dub_languages(local_library):
+    with library.tenant_scope("church-a", None):
+        video = library.upload_file(b"video", "sermon.mp4")
+        audio = library.upload_file(b"audio", "sermon_dub_fr.mp3")
+        index = library._load_index()
+        index["files"][video["id"]].update(
+            {
+                "cinema_public": True,
+                "cinema_audio_dubs": {"fr": audio["id"]},
+            }
+        )
+        library._save_index(index)
+
+    row = main._cinema_catalog_row(
+        video["id"],
+        index["files"][video["id"]],
+        set(),
+    )
+
+    assert row["audio_languages"] == [{"code": "fr", "name": "French"}]
+    with library.tenant_scope("church-a", None):
+        assert main._cinema_audio_dub_entry(video["id"], "fr")[0] == audio["id"]
+        with pytest.raises(main.HTTPException) as exc_info:
+            main._cinema_audio_dub_entry(video["id"], "nl")
+        assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_public_cinema_audio_stream_requires_valid_link_and_serves_linked_file(local_library):
+    with library.tenant_scope("church-a", None):
+        video = library.upload_file(b"video", "sermon.mp4")
+        audio = library.upload_file(b"audio bytes", "sermon_dub_fr.mp3")
+        index = library._load_index()
+        index["files"][video["id"]].update(
+            {"cinema_public": True, "cinema_audio_dubs": {"fr": audio["id"]}}
+        )
+        library._save_index(index)
+        token = library.get_or_create_cinema_share_token()
+
+    response = await main.stream_public_cinema_audio_dub(
+        "church-a",
+        token,
+        video["id"],
+        "fr",
+    )
+
+    assert response.media_type == "audio/mpeg"
+    assert Path(response.path).read_bytes() == b"audio bytes"
+    with pytest.raises(main.HTTPException) as exc_info:
+        await main.stream_public_cinema_audio_dub(
+            "church-a",
+            "invalid-token",
+            video["id"],
+            "fr",
+        )
+    assert exc_info.value.status_code == 404
+
+
 def test_list_cinema_cover_ids_reads_local_covers_in_one_directory_listing(local_library):
     with library.tenant_scope("church-a", None):
         cover_dir = library._tenant_library_dir() / "covers"
@@ -124,6 +183,7 @@ async def test_cinema_update_with_uploaded_cover_does_not_download_video(monkeyp
         "video-1": {"type": "video", "name": "sermon.mp4"},
         "vtt-nl": {"type": "vtt"},
         "vtt-fr": {"type": "vtt"},
+        "audio-fr": {"type": "audio"},
     }
     saved = {}
     cover_path = tmp_path / "cinema_cover_video-1.jpg"
@@ -152,12 +212,76 @@ async def test_cinema_update_with_uploaded_cover_does_not_download_video(monkeyp
         cover_type="upload",
         cover_second="0",
         subtitles_json='{"nl":"vtt-nl","fr":"vtt-fr"}',
+        audio_dubs_json='{"fr":"audio-fr"}',
         cover_file=UploadFile(filename="cover.jpg", file=BytesIO(b"cover")),
     )
 
     assert result == {"success": True, "cinema_public": True}
     assert saved["subtitles"] == {"nl": "vtt-nl", "fr": "vtt-fr"}
+    assert saved["audio_dubs"] == {"fr": "audio-fr"}
     assert cover_path.read_bytes() == b"cover"
+
+
+@pytest.mark.asyncio
+async def test_cinema_update_rejects_non_audio_dub_file(monkeypatch):
+    monkeypatch.setattr(main, "_require_cinema_publisher", lambda _request: "publisher")
+    monkeypatch.setattr(
+        library,
+        "get_file_entry",
+        lambda file_id: {"type": "video" if file_id == "video-1" else "vtt"},
+    )
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": []})
+
+    with pytest.raises(main.HTTPException) as exc_info:
+        await main.set_library_file_cinema(
+            request,
+            "video-1",
+            public="true",
+            title="Sermon",
+            description="",
+            cover_type="frame",
+            cover_second="0",
+            subtitles_json="{}",
+            audio_dubs_json='{"fr":"vtt-1"}',
+        )
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_cinema_unpublish_only_removes_video_from_public_link(monkeypatch):
+    stored = {"cinema_public": True, "cinema_title": "Keep this title"}
+    monkeypatch.setattr(main, "_require_cinema_publisher", lambda _request: "publisher")
+    monkeypatch.setattr(
+        library,
+        "get_file_entry",
+        lambda _file_id: {"type": "video", "name": "sermon.mp4"},
+    )
+    monkeypatch.setattr(
+        library,
+        "set_cinema_public",
+        lambda file_id, public: stored.update(cinema_public=public) or True,
+    )
+    monkeypatch.setattr(
+        library,
+        "set_cinema_metadata",
+        lambda *_args, **_kwargs: pytest.fail("unpublishing must preserve existing metadata"),
+    )
+    monkeypatch.setattr(
+        library,
+        "delete_cinema_cover_gcs",
+        lambda *_args: pytest.fail("unpublishing must preserve the library cover"),
+    )
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": []})
+
+    result = await main.set_library_file_cinema(
+        request,
+        "video-1",
+        public="false",
+    )
+
+    assert result == {"success": True, "cinema_public": False}
+    assert stored == {"cinema_public": False, "cinema_title": "Keep this title"}
 
 
 @pytest.mark.asyncio
@@ -170,6 +294,7 @@ async def test_cinema_watch_page_does_not_load_video_before_playback(monkeypatch
             "name": "sermon.mp4",
             "cinema_public": True,
             "cinema_subtitles": {},
+            "cinema_audio_dubs": {"fr": "audio-fr"},
         },
     )
     monkeypatch.setattr(
@@ -184,7 +309,7 @@ async def test_cinema_watch_page_does_not_load_video_before_playback(monkeypatch
             "type": "http",
             "method": "GET",
             "path": "/api/cinema/watch/video-1",
-            "query_string": b"token=test-token",
+            "query_string": b"token=test-token&aud=fr",
             "headers": [],
         }
     )
@@ -192,6 +317,64 @@ async def test_cinema_watch_page_does_not_load_video_before_playback(monkeypatch
 
     assert response.status_code == 200
     assert b'<source src="/api/cinema/video/video-1?token=test-token"' in response.body
+    assert b'<audio id="dubAudio" src="/api/cinema/dub/video-1/fr?token=test-token"' in response.body
+    assert b'<video id="videoPlayer" controls muted>' in response.body
+    assert b'<div class="cinema-watch-ripple" aria-hidden="true">' in response.body
+    assert b"@keyframes cinema-watch-ripple" in response.body
+
+
+@pytest.mark.asyncio
+async def test_cinema_watch_page_renders_multiple_selected_subtitles(monkeypatch):
+    monkeypatch.setattr(
+        library,
+        "get_file_entry",
+        lambda _file_id: {
+            "type": "video",
+            "name": "sermon.mp4",
+            "cinema_public": True,
+            "cinema_subtitles": {"fr": "vtt-fr", "en": "vtt-en"},
+            "cinema_audio_dubs": {},
+        },
+    )
+    monkeypatch.setattr(library, "is_gcs_active", lambda: False)
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/cinema/watch/video-1",
+            "query_string": b"token=test-token&lang=fr&lang2=en",
+            "headers": [],
+        }
+    )
+    response = await main.watch_video_with_subtitles(request, "video-1", lang="fr")
+
+    assert response.status_code == 200
+    assert b"vtt-fr?token=test-token&line=-2" in response.body
+    assert b"vtt-en?token=test-token&line=-1" in response.body
+    assert b"value='fr' onchange='updateSubtitleChoices(event)' checked" in response.body
+    assert b"value='en' onchange='updateSubtitleChoices(event)' checked" in response.body
+    assert b"updateSubtitleChoices(event)" in response.body
+
+
+@pytest.mark.asyncio
+async def test_cinema_vtt_can_position_subtitles_for_simultaneous_tracks(monkeypatch):
+    monkeypatch.setattr(main, "_cinema_vtt_allowed", lambda _vtt_id: True)
+    monkeypatch.setattr(
+        library,
+        "get_file",
+        lambda _vtt_id: (
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000 align:start\nBonjour\n",
+            "bonjour.vtt",
+        ),
+    )
+
+    response = await main.stream_cinema_vtt("vtt-fr", line=-2)
+
+    assert response.media_type == "text/vtt"
+    body = response.body.decode()
+    assert "00:00:01.000 --> 00:00:02.000 align:start line:-2" in body
+    assert "Bonjour" in body
 
 
 def test_signed_gcs_url_uses_refreshed_credentials_service_account(monkeypatch):

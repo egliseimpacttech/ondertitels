@@ -2,6 +2,9 @@
 uploads/
 output/
 /library/
+library_index.json
+.tmp_gcs_index.json
+.tmp_merged_index.json
 
 # Logs / caches
 *.log

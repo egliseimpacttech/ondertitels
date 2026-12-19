@@ -7,7 +7,7 @@ type Props = {
   accept: string;
   source: FileSource | null;
   onLocalFile: (file: File) => void;
-  onOpenLibrary: () => void;
+  onOpenLibrary?: () => void;
   hideLibrary?: boolean;
 };
 
@@ -30,7 +30,7 @@ export function FileSourcePicker({ accept, source, onLocalFile, onOpenLibrary, h
       <Button variant="secondary" size="sm" onClick={() => inputRef.current?.click()}>
         Depuis l’ordinateur
       </Button>
-      {!hideLibrary ? (
+      {!hideLibrary && onOpenLibrary ? (
         <Button variant="secondary" size="sm" onClick={onOpenLibrary}>
           Depuis la bibliothèque
         </Button>

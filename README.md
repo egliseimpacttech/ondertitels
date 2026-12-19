@@ -34,6 +34,8 @@ Web app to generate **WebVTT subtitles** from sermon audio/video, translate to m
 5. **Church workspaces** — Separate church libraries, invited email access, Stripe subscriptions, and storage quotas.
 6. **Public Cinema links** — Church admins can share a read-only link to published videos and their subtitles; the link can be revoked.
 7. **Desktop installation** — Installable Progressive Web App (PWA) on supported desktop browsers.
+8. **Unified library and editor** — The Bibliothèque combines file/folder management with video playback and VTT editing. Uploads stay private by default; authorized users can publish selected media to the shareable public library.
+9. **Automatic subtitle links** — Transcription outputs use `<video>_sub_<detected-language>.vtt`; translations use `<video>_sub_<target-language>.vtt`. Generated subtitles are linked to their source video without replacing an existing subtitle for that language.
 
 ## Church subscriptions and storage
 
@@ -63,7 +65,7 @@ Web app to generate **WebVTT subtitles** from sermon audio/video, translate to m
 - Interface in **French**.
 - Modern **React + TypeScript** frontend (`web/`) with Vite.
 - Design system: Syne + Figtree, forest-green accents, responsive shell.
-- Views: Accueil (studio), Cinéma, Espace de travail, Bibliothèque, Administration.
+- Views: Accueil (studio), Cinéma, Bibliothèque (file management and editor), Administration.
 
 ## Subtitle styling
 

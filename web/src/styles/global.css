@@ -808,6 +808,10 @@ body.cinema-mode .drawer-signout {
   width: min(1100px, calc(100% - 40px));
 }
 
+.page--studio-wide {
+  width: min(1400px, calc(100% - 40px));
+}
+
 .page--cinema {
   width: min(1280px, calc(100% - 32px));
   padding-top: 16px;
@@ -1000,6 +1004,227 @@ body.cinema-mode .drawer-signout {
 
 .studio-page-body {
   margin-top: 18px;
+}
+
+.dubbing-studio-layout {
+  display: grid;
+  grid-template-columns: minmax(260px, 0.8fr) minmax(0, 1.2fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.dubbing-studio-source,
+.dubbing-studio-video,
+.dubbing-studio-editor {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.dubbing-studio-video video {
+  display: block;
+  width: 100%;
+  max-height: 58vh;
+  border-radius: 12px;
+  background: #080d0a;
+}
+
+.dubbing-studio-cues {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.dubbing-studio-cues > div {
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+}
+
+.dubbing-studio-cues span {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.dubbing-studio-cues p {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+}
+
+.dubbing-studio-placeholder {
+  display: grid;
+  min-height: 90px;
+  place-items: center;
+  padding: 18px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.dubbing-studio-editor {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.dubbing-studio-timeline {
+  display: grid;
+  gap: 8px;
+}
+
+.dubbing-studio-ruler {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.dubbing-studio-zoom {
+  display: grid;
+  grid-template-columns: auto minmax(140px, 1fr);
+  align-items: center;
+  gap: 12px;
+  max-width: 420px;
+  font-size: 0.82rem;
+}
+
+.dubbing-studio-track {
+  position: relative;
+  height: 68px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: repeating-linear-gradient(
+    90deg,
+    rgba(34, 128, 91, 0.06) 0,
+    rgba(34, 128, 91, 0.06) 1px,
+    transparent 1px,
+    transparent 10%
+  );
+  cursor: crosshair;
+}
+
+.dubbing-studio-selection {
+  position: absolute;
+  z-index: 1;
+  inset-block: 0;
+  background: rgba(232, 173, 49, 0.2);
+  pointer-events: none;
+}
+
+.dubbing-studio-clip {
+  position: absolute;
+  z-index: 2;
+  top: 16px;
+  height: 26px;
+  min-width: 4px;
+  border: 1px solid #65d8a2;
+  border-radius: 6px;
+  background: repeating-linear-gradient(
+    135deg,
+    rgba(43, 175, 117, 0.8) 0,
+    rgba(43, 175, 117, 0.8) 5px,
+    rgba(22, 111, 73, 0.9) 5px,
+    rgba(22, 111, 73, 0.9) 9px
+  );
+  cursor: pointer;
+}
+
+.dubbing-studio-playhead {
+  position: absolute;
+  z-index: 3;
+  inset-block: 0;
+  width: 2px;
+  background: #e85c5c;
+  pointer-events: none;
+}
+
+.dubbing-studio-playhead-input {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.85rem;
+}
+
+.dubbing-studio-playhead-input input {
+  width: 110px;
+}
+
+.dubbing-studio-edit-controls,
+.dubbing-studio-clips {
+  display: grid;
+  gap: 10px;
+}
+
+.dubbing-studio-edit-controls {
+  grid-template-columns: repeat(auto-fit, minmax(150px, max-content));
+}
+
+.dubbing-studio-clip-row {
+  display: grid;
+  grid-template-columns: minmax(85px, 0.55fr) minmax(180px, 1.3fr) minmax(105px, 0.7fr) minmax(125px, 0.9fr) minmax(170px, 1.3fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.dubbing-studio-clip-row audio {
+  width: 100%;
+  min-width: 0;
+}
+
+.dubbing-studio-clip-row label {
+  display: grid;
+  gap: 5px;
+  font-size: 0.78rem;
+}
+
+.dubbing-studio-volume {
+  grid-template-columns: auto 1fr;
+  align-items: center;
+}
+
+.dubbing-studio-volume svg {
+  grid-row: span 2;
+}
+
+.dubbing-studio-clip-row > span {
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.dubbing-studio-export audio {
+  width: 100%;
+}
+
+@media (max-width: 800px) {
+  .dubbing-studio-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .dubbing-studio-clip-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .dubbing-studio-clip-row audio {
+    grid-column: 1 / -1;
+  }
+
+  .dubbing-studio-cues {
+    grid-template-columns: 1fr;
+  }
+
+  .dubbing-studio-volume {
+    grid-column: 1 / -1;
+  }
 }
 
 /* ── Live translation ── */
@@ -2110,6 +2335,7 @@ fieldset legend {
   min-height: 340px;
   margin-bottom: 28px;
   background: #0a1510;
+  --cinema-hero-background: #050a08;
 }
 
 .cinema-hero-bg {
@@ -2129,7 +2355,7 @@ fieldset legend {
   position: absolute;
   inset: 0;
   background: linear-gradient(90deg, rgba(5, 10, 8, 0.92) 0%, rgba(5, 10, 8, 0.55) 48%, rgba(5, 10, 8, 0.25) 100%),
-    linear-gradient(0deg, rgba(5, 10, 8, 0.9) 0%, transparent 55%);
+    linear-gradient(0deg, var(--cinema-hero-background) 0%, rgba(5, 10, 8, 0.6) 28%, transparent 68%);
 }
 
 .cinema-hero-content {
@@ -2175,8 +2401,43 @@ fieldset legend {
   padding: 9px 14px;
 }
 
+.cinema-subtitle-picker {
+  display: grid;
+  gap: 7px;
+  min-width: 220px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 12px;
+}
+
+.cinema-subtitle-picker legend {
+  padding: 0 4px;
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+.cinema-subtitle-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.cinema-subtitle-option input {
+  margin: 0;
+  accent-color: #8fd9b4;
+}
+
+.cinema-subtitle-picker-hint {
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 0.75rem;
+}
+
 .cinema-empty {
   margin: 40px 0;
+  color: #fff;
 }
 
 .cinema-loading {
@@ -2268,6 +2529,10 @@ fieldset legend {
     #07140f;
 }
 
+.public-cinema .cinema-hero {
+  --cinema-hero-background: #07140f;
+}
+
 .public-cinema-header {
   display: flex;
   align-items: center;
@@ -2302,45 +2567,174 @@ fieldset legend {
   color: rgba(232, 242, 236, 0.72);
 }
 
-.public-cinema-player {
-  margin-bottom: 28px;
-  padding: 18px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.04);
-}
-
-.public-cinema-player-heading {
+.public-cinema-watch {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
   display: flex;
-  justify-content: space-between;
-  align-items: start;
-  gap: 18px;
-  margin-bottom: 14px;
+  flex-direction: column;
+  align-items: center;
+  overflow-y: auto;
+  padding: 64px 20px 20px;
+  box-sizing: border-box;
+  color: #fff;
+  background: #000;
 }
 
-.public-cinema-player-heading h2 {
-  margin: 0 0 6px;
+.public-cinema-watch .cinema-watch-ripple {
+  z-index: 0;
+  right: 12%;
+  bottom: 12%;
+  width: min(42vw, 340px);
+  height: min(42vw, 340px);
+  opacity: 0.8;
 }
 
-.public-cinema-player-heading p {
-  margin: 0;
-  color: rgba(232, 242, 236, 0.72);
+.public-cinema-watch-content {
+  position: relative;
+  z-index: 1;
+  width: min(1200px, 100%);
+  margin: auto;
 }
 
-.public-cinema-player-heading label {
+.public-cinema-watch > .message {
+  position: relative;
+  z-index: 1;
+}
+
+.public-cinema-watch-content h1 {
+  margin: 0 0 20px;
+  text-align: center;
+  font-size: 1.5rem;
+}
+
+.public-cinema-watch video {
+  display: block;
+  width: 100%;
+  max-height: 70vh;
+  background: #000;
+}
+
+.public-cinema-watch video::cue(.cinema-subtitle-color-0) {
+  color: #fff;
+}
+
+.public-cinema-watch video::cue(.cinema-subtitle-color-1) {
+  color: #ffe36e;
+}
+
+.public-cinema-watch video::cue(.cinema-subtitle-color-2) {
+  color: #79ddff;
+}
+
+.public-cinema-watch video::cue(.cinema-subtitle-color-3) {
+  color: #ff9bcf;
+}
+
+.public-cinema-watch video::cue(.cinema-subtitle-size-1) {
+  font-size: 100%;
+}
+
+.public-cinema-watch video::cue(.cinema-subtitle-size-2) {
+  font-size: 82%;
+}
+
+.public-cinema-watch video::cue(.cinema-subtitle-size-3) {
+  font-size: 70%;
+}
+
+.public-cinema-watch video::cue(.cinema-subtitle-size-4) {
+  font-size: 62%;
+}
+
+.public-cinema-subtitles {
   display: grid;
-  gap: 6px;
-  flex: 0 0 min(220px, 40%);
+  gap: 8px;
+  min-width: min(280px, 100%);
   font-size: 0.82rem;
 }
 
-.public-cinema-player video {
-  display: block;
-  width: 100%;
-  max-height: 72vh;
-  aspect-ratio: 16 / 9;
-  border-radius: 12px;
-  background: #000;
+.public-cinema-subtitles-label {
+  font-weight: 600;
+}
+
+.public-cinema-subtitle-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  cursor: pointer;
+}
+
+.public-cinema-subtitle-choice input {
+  margin: 0;
+  accent-color: var(--green, #1a6b4c);
+}
+
+.public-cinema-subtitle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.public-cinema-subtitle-row .cinema-lang-select {
+  min-width: 0;
+  flex: 1;
+}
+
+.public-cinema-subtitle-swatch {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  border-radius: 50%;
+}
+
+.public-cinema-subtitle-remove,
+.public-cinema-subtitle-add {
+  border: 0;
+  color: #fff;
+  background: transparent;
+  cursor: pointer;
+}
+
+.public-cinema-subtitle-remove {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  font-size: 1.25rem;
+}
+
+.public-cinema-subtitle-remove:hover,
+.public-cinema-subtitle-add:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.public-cinema-subtitle-add {
+  justify-self: start;
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+
+.public-cinema-subtitle-error {
+  color: #ffb4b4;
+}
+
+.public-cinema-watch-back {
+  position: absolute;
+  z-index: 1;
+  top: 20px;
+  left: 20px;
+  padding: 10px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.62);
+  text-decoration: none;
+}
+
+.public-cinema-watch-back:hover {
+  background: rgba(255, 255, 255, 0.14);
 }
 
 @media (max-width: 640px) {
@@ -2360,17 +2754,20 @@ fieldset legend {
     justify-self: end;
   }
 
-  .public-cinema-player {
-    padding: 12px;
+  .public-cinema-watch-back {
+    top: 12px;
+    left: 12px;
   }
 
-  .public-cinema-player-heading {
-    flex-direction: column;
+  .public-cinema-watch {
+    padding: 64px 12px 12px;
   }
 
-  .public-cinema-player-heading label {
-    flex-basis: auto;
-    width: 100%;
+  .public-cinema-watch .cinema-watch-ripple {
+    right: 4%;
+    bottom: 8%;
+    width: min(58vw, 300px);
+    height: min(58vw, 300px);
   }
 }
 

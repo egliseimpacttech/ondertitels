@@ -3,6 +3,10 @@ from pathlib import Path
 from typing import Dict, List
 
 
+def _is_ellipsis_only(text: str) -> bool:
+    return bool(text) and all(char in ".…" for char in text)
+
+
 def _format_vtt_time(seconds: float) -> str:
     """Convert seconds to WebVTT time: HH:MM:SS.mmm"""
     if seconds < 0:
@@ -54,12 +58,12 @@ def generate_vtt(
             texts = translations.get(lang, [])
             text = texts[i] if i < len(texts) else ""
             text = (text or "").strip()
-            if text:
+            if text and not _is_ellipsis_only(text):
                 text_lines.append(text)
 
         if not text_lines:
             orig = (seg.get("text") or "").strip()
-            if orig:
+            if orig and not _is_ellipsis_only(orig):
                 text_lines.append(orig)
 
         if not text_lines:

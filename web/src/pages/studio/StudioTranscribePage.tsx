@@ -1,96 +1,201 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Mic2 } from 'lucide-react';
 import { StudioPageShell } from '@/components/studio/StudioPageShell';
 import { FileSourcePicker } from '@/components/ui/FileSourcePicker';
 import { Button } from '@/components/ui/Button';
 import { JobResult } from '@/components/ui/JobResult';
 import { LibPickerModal } from '../../components/library/LibPickerModal';
-import { downloadViaApi, isLocalHost } from '@/lib/api';
-import { createResumableSession, uploadResumableWithRetry } from '@/lib/gcs';
-import { runJob, type JobProgress } from '@/lib/jobs';
+import { apiBase, downloadViaApi } from '@/lib/api';
+import {
+  clearJobProgress,
+  publishJobProgress,
+  registerJobController,
+  readJobProgress,
+  requestJobCancellation,
+  resumeJob,
+  runJob,
+  subscribeJobProgress,
+  unregisterJobController,
+  type JobProgress,
+} from '@/lib/jobs';
 import { saveJobToLibrary } from '@/lib/studio';
+import { uploadLibraryFile } from '@/lib/libraryUpload';
 import { useAuth } from '@/context/AuthContext';
 import type { FileSource } from '@/types';
 
 export function StudioTranscribePage() {
-  const { storageBackend } = useAuth();
+  const { user } = useAuth();
   const [file, setFile] = useState<FileSource | null>(null);
+  const [libraryFilename, setLibraryFilename] = useState('');
   const [output, setOutput] = useState<'vtt' | 'txt'>('vtt');
   const [isolateVoice, setIsolateVoice] = useState(false);
   const [progress, setProgress] = useState<JobProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [librarySaved, setLibrarySaved] = useState(false);
+  const [librarySaveError, setLibrarySaveError] = useState<string | null>(null);
+  const controllerRef = useRef<AbortController | null>(null);
+  const progressRef = useRef<JobProgress | null>(null);
+  const persistenceKey = user ? `transcription:${user.uid}` : null;
+
+  useEffect(() => {
+    if (!user || !persistenceKey) return;
+    const handleProgress = (next: JobProgress | null) => {
+      setProgress(next);
+      setBusy(next?.phase === 'uploading' || next?.phase === 'running');
+      setError(next?.phase === 'error' ? next.message : null);
+    };
+    handleProgress(readJobProgress(persistenceKey));
+    const unsubscribe = subscribeJobProgress(persistenceKey, handleProgress);
+    resumeJob(persistenceKey, user.uid, handleProgress);
+    return unsubscribe;
+  }, [persistenceKey, user]);
+
+  function emitProgress(next: JobProgress) {
+    publishJobProgress(persistenceKey || undefined, (value) => {
+      progressRef.current = value;
+      setProgress(value);
+    }, next);
+  }
+
+  function getCurrentProgress(): JobProgress | null {
+    return progressRef.current;
+  }
 
   async function handleTranscribe() {
+    if (busy) return;
     if (!file) {
       setError('Sélectionnez un fichier audio ou vidéo.');
       return;
     }
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    registerJobController(persistenceKey || undefined, controller);
+    if (persistenceKey) clearJobProgress(persistenceKey);
     setBusy(true);
     setError(null);
+    setLibrarySaved(false);
+    setLibrarySaveError(null);
     setProgress(null);
+    progressRef.current = null;
     try {
       const isTxt = output === 'txt';
-      const inputName = file.kind === 'local' ? file.file.name : file.name;
-      const MAX_DIRECT_UPLOAD_MB = 25;
-      const localLarge =
-        file.kind === 'local' &&
-        storageBackend === 'gcs' &&
-        !isLocalHost() &&
-        (file.file.size || 0) > MAX_DIRECT_UPLOAD_MB * 1024 * 1024;
+      let inputName = file.kind === 'local' ? file.file.name : file.name;
+      let fileId = file.kind === 'library' ? file.libraryId : '';
+      if (file.kind === 'local') {
+        emitProgress({ phase: 'uploading', progress: 1, message: 'Enregistrement du fichier dans la bibliothèque…' });
+        const uploaded = await uploadLibraryFile(
+          file.file,
+          '',
+          libraryFilename.trim(),
+          (uploadProgress, message) => {
+            emitProgress({ phase: 'uploading', progress: uploadProgress, message });
+          },
+          controller.signal,
+        );
+        if (!uploaded.id) throw new Error('Le téléversement n’a pas retourné l’identifiant du fichier.');
+        fileId = uploaded.id;
+        inputName = uploaded.name || inputName;
+      }
+      const fd = new FormData();
+      fd.append('file_id', fileId);
+      fd.append('isolate_voice', isolateVoice ? '1' : 'false');
+      const isVideo = /\.(mp4|webm|mkv)$/i.test(inputName);
+      await runJob({
+        endpoint: isTxt ? '/api/transcribe-text-library' : '/api/transcribe-library',
+        formData: fd,
+        downloadName: isTxt ? 'transcript.txt' : 'transcription.vtt',
+        resultUrlSuffix: isTxt ? '.txt' : '.vtt',
+        saveMeta: {
+          inputFileName: inputName,
+          librarySuffix: isTxt ? 'transcript' : 'sub_auto',
+          linkedVideoId: !isTxt && isVideo ? fileId : undefined,
+        },
+        onProgress: emitProgress,
+        persistenceKey: persistenceKey || undefined,
+        ownerUid: user?.uid,
+        signal: controller.signal,
+      });
 
-      if (localLarge && file.kind === 'local') {
-        setProgress({ phase: 'uploading', progress: 1, message: 'Envoi vers le stockage…' });
-        const f = file.file;
-        const contentType = f.type || 'application/octet-stream';
-        const initData = await createResumableSession(f.name, contentType);
-        await uploadResumableWithRetry(initData.session_url, f, contentType, (loaded, total) => {
-          const pct = total ? Math.max(1, Math.min(90, Math.round((loaded / total) * 90))) : 1;
-          setProgress({ phase: 'uploading', progress: pct, message: `Téléversement… ${pct}%` });
-        });
-        const gcsForm = new FormData();
-        gcsForm.append('object_name', initData.object_name);
-        gcsForm.append('isolate_voice', isolateVoice ? '1' : 'false');
-        await runJob({
-          endpoint: isTxt ? '/api/transcribe-text-gcs' : '/api/transcribe-gcs',
-          formData: gcsForm,
-          downloadName: isTxt ? 'transcript.txt' : 'transcription.vtt',
-          resultUrlSuffix: isTxt ? '.txt' : '.vtt',
-          saveMeta: { inputFileName: inputName, librarySuffix: isTxt ? 'transcript' : 'transcription' },
-          onProgress: setProgress,
-        });
-      } else {
-        const fd = new FormData();
-        if (file.kind === 'local') {
-          fd.append('file', file.file);
-          fd.append('isolate_voice', isolateVoice ? '1' : 'false');
-          await runJob({
-            endpoint: isTxt ? '/api/transcribe-text' : '/api/transcribe',
-            formData: fd,
-            downloadName: isTxt ? 'transcript.txt' : 'transcription.vtt',
-            resultUrlSuffix: isTxt ? '.txt' : '.vtt',
-            saveMeta: { inputFileName: inputName, librarySuffix: isTxt ? 'transcript' : 'transcription' },
-            onProgress: setProgress,
+      const completed = getCurrentProgress();
+      if (!isTxt && completed?.phase === 'done' && completed.jobId && completed.downloadName) {
+        try {
+          await saveJobToLibrary(completed.jobId, completed.downloadName, '.vtt', {
+            videoId: completed.linkedVideoId,
+            languages: completed.detectedLanguage ? [completed.detectedLanguage] : [],
           });
-        } else {
-          fd.append('file_id', file.libraryId);
-          fd.append('isolate_voice', isolateVoice ? '1' : 'false');
-          await runJob({
-            endpoint: isTxt ? '/api/transcribe-text-library' : '/api/transcribe-library',
-            formData: fd,
-            downloadName: isTxt ? 'transcript.txt' : 'transcription.vtt',
-            resultUrlSuffix: isTxt ? '.txt' : '.vtt',
-            saveMeta: { inputFileName: inputName, librarySuffix: isTxt ? 'transcript' : 'transcription' },
-            onProgress: setProgress,
-          });
+          setLibrarySaved(true);
+        } catch (saveError) {
+          setLibrarySaveError(
+            saveError instanceof Error
+              ? `La transcription est terminée, mais l’enregistrement dans la bibliothèque a échoué : ${saveError.message}`
+              : 'La transcription est terminée, mais l’enregistrement dans la bibliothèque a échoué.',
+          );
         }
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Erreur');
+      if (controller.signal.aborted) {
+        const previous = persistenceKey ? readJobProgress(persistenceKey) : null;
+        if (!previous?.jobId) {
+          emitProgress({
+            phase: 'cancelled',
+            progress: previous?.progress || 0,
+            message: 'Téléversement annulé.',
+          });
+        }
+      } else {
+        const message = e instanceof Error ? e.message : 'Erreur';
+        const previous = persistenceKey ? readJobProgress(persistenceKey) : progress;
+        setError(message);
+        emitProgress({
+          ...previous,
+          phase: 'error',
+          progress: previous?.progress || 0,
+          message,
+        });
+      }
     } finally {
+      controllerRef.current = null;
+      unregisterJobController(persistenceKey || undefined, controller);
       setBusy(false);
     }
+  }
+
+  async function cancelTranscription() {
+    const latest = persistenceKey ? readJobProgress(persistenceKey) : progress;
+    if (!latest) return;
+
+    if (latest.jobId) {
+      const status = await requestJobCancellation(latest.jobId);
+      const phase = status.cancelled
+        ? 'cancelled'
+        : status.done
+          ? status.error
+            ? 'error'
+            : 'done'
+          : 'running';
+      emitProgress({
+        ...latest,
+        phase,
+        progress: status.progress ?? latest.progress,
+        message: status.error || status.message || latest.message,
+        downloadUrl:
+          phase === 'done'
+            ? `${apiBase}/api/result/${latest.jobId}${latest.resultSuffix || '.vtt'}`
+            : latest.downloadUrl,
+      });
+      return;
+    }
+
+    const controller = controllerRef.current;
+    if (!controller) return;
+    controller.abort();
+    emitProgress({
+      ...latest,
+      phase: 'cancelled',
+      message: 'Téléversement annulé.',
+    });
   }
 
   return (
@@ -115,10 +220,23 @@ export function StudioTranscribePage() {
         <FileSourcePicker
           accept=".mp4,.mp3,.wav,.m4a"
           source={file}
-          onLocalFile={(f) => setFile({ kind: 'local', file: f })}
+          onLocalFile={(f) => {
+            setFile({ kind: 'local', file: f });
+            setLibraryFilename('');
+          }}
           onOpenLibrary={() => setPickerOpen(true)}
         />
       </div>
+      {file?.kind === 'local' ? (
+        <label className="field">
+          <span>Nom du fichier dans la bibliothèque</span>
+          <input
+            value={libraryFilename}
+            onChange={(event) => setLibraryFilename(event.target.value)}
+            placeholder={file.file.name}
+          />
+        </label>
+      ) : null}
       <label className="check-row" style={{ marginTop: 12 }}>
         <input
           type="checkbox"
@@ -135,14 +253,19 @@ export function StudioTranscribePage() {
       <JobResult
         progress={progress}
         error={error}
-        downloadLabel={output === 'txt' ? 'Télécharger le TXT' : 'Télécharger le VTT'}
+        downloadLabel={progress?.resultSuffix === '.txt' || output === 'txt' ? 'Télécharger le TXT' : 'Télécharger le VTT'}
+        onCancel={
+          progress?.phase === 'uploading' || progress?.phase === 'running'
+            ? cancelTranscription
+            : undefined
+        }
         onDownload={
           progress?.downloadUrl
             ? () => void downloadViaApi(progress.downloadUrl!, progress.downloadName || 'result')
             : undefined
         }
         onSaveToLibrary={
-          progress?.jobId
+          output === 'txt' && progress?.jobId
             ? () =>
                 void saveJobToLibrary(
                   progress.jobId!,
@@ -152,11 +275,13 @@ export function StudioTranscribePage() {
             : undefined
         }
       />
+      {librarySaved ? <div className="message">Sous-titres enregistrés dans la Bibliothèque.</div> : null}
+      {librarySaveError ? <div className="message error" role="alert">{librarySaveError}</div> : null}
       <LibPickerModal
         open={pickerOpen}
         filterTypes={['audio', 'video']}
         onClose={() => setPickerOpen(false)}
-        onSelect={(f) => setFile({ kind: 'library', libraryId: f.libraryId, name: f.name })}
+        onSelect={(f) => setFile({ kind: 'library', libraryId: f.id, name: f.name })}
       />
     </StudioPageShell>
   );

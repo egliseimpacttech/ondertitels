@@ -4,14 +4,18 @@ import type { JobStatus } from '@/types';
 import { buildProcessedOutputFilename, formatEta, yieldForPaint } from './filenames';
 
 export type JobProgress = {
-  phase: 'uploading' | 'running' | 'done' | 'error';
+  phase: 'uploading' | 'running' | 'done' | 'error' | 'cancelled';
   progress: number;
   message: string;
   warning?: string;
+  indeterminate?: boolean;
+  indeterminateStartedAt?: number;
   jobId?: string;
   downloadUrl?: string;
   downloadName?: string;
   resultSuffix?: string;
+  detectedLanguage?: string;
+  linkedVideoId?: string;
 };
 
 export type RunJobOptions = {
@@ -20,7 +24,11 @@ export type RunJobOptions = {
   downloadName: string;
   startMessage?: string;
   resultUrlSuffix?: string;
-  saveMeta?: { inputFileName: string; librarySuffix: string };
+  saveMeta?: {
+    inputFileName: string;
+    librarySuffix: string;
+    linkedVideoId?: string;
+  };
   onProgress: (p: JobProgress) => void;
   persistenceKey?: string;
   ownerUid?: string;
@@ -30,6 +38,22 @@ export type RunJobOptions = {
 const JOB_PROGRESS_EVENT = 'ondertitels:job-progress';
 const JOB_PROGRESS_STORAGE_PREFIX = 'ondertitels:job:';
 const activeMonitors = new Set<string>();
+const activeJobControllers = new Map<string, AbortController>();
+
+export function registerJobController(key: string | undefined, controller: AbortController) {
+  if (key) activeJobControllers.set(key, controller);
+}
+
+export function unregisterJobController(key: string | undefined, controller: AbortController) {
+  if (key && activeJobControllers.get(key) === controller) activeJobControllers.delete(key);
+}
+
+export function abortActiveJob(key: string): boolean {
+  const controller = activeJobControllers.get(key);
+  if (!controller) return false;
+  controller.abort();
+  return true;
+}
 
 type JobProgressEventDetail = {
   key: string;
@@ -45,7 +69,7 @@ export function readJobProgress(key: string): JobProgress | null {
     const raw = sessionStorage.getItem(storageKey(key));
     if (!raw) return null;
     const progress = JSON.parse(raw) as JobProgress;
-    return ['uploading', 'running', 'done', 'error'].includes(progress.phase)
+    return ['uploading', 'running', 'done', 'error', 'cancelled'].includes(progress.phase)
       ? progress
       : null;
   } catch {
@@ -65,7 +89,7 @@ export function subscribeJobProgress(
   return () => window.removeEventListener(JOB_PROGRESS_EVENT, listener);
 }
 
-function publishJobProgress(
+export function publishJobProgress(
   key: string | undefined,
   onProgress: (progress: JobProgress) => void,
   progress: JobProgress,
@@ -84,7 +108,7 @@ function publishJobProgress(
   );
 }
 
-function clearJobProgress(key: string) {
+export function clearJobProgress(key: string) {
   try {
     sessionStorage.removeItem(storageKey(key));
   } catch (error) {
@@ -125,7 +149,52 @@ type MonitorJobOptions = {
   ownerUid?: string;
   onProgress: (progress: JobProgress) => void;
   signal?: AbortSignal;
+  saveMeta?: RunJobOptions['saveMeta'];
 };
+
+export async function requestJobCancellation(jobId: string): Promise<JobStatus> {
+  const res = await apiFetch(`${apiBase}/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  });
+  const status = (await res.json().catch(() => ({}))) as JobStatus & { detail?: unknown };
+  if (!res.ok) {
+    throw new Error(
+      typeof status.detail === 'string'
+        ? status.detail
+        : `Échec de l’annulation : ${res.status}`,
+    );
+  }
+  return status;
+}
+
+async function completeCancellation(opts: MonitorJobOptions, emit: (progress: JobProgress) => void, jobMeta: {
+  jobId: string;
+  downloadName: string;
+  resultSuffix: string;
+}) {
+  const status = await requestJobCancellation(opts.jobId);
+  if (status.done && !status.cancelled && !status.error) {
+    emit({
+      phase: 'done',
+      progress: status.progress || 100,
+      message: `${status.progress || 100}% — ${status.message || ''}`,
+      warning: status.warning,
+      downloadUrl: `${apiBase}/api/result/${opts.jobId}${opts.resultUrlSuffix}`,
+      ...jobMeta,
+    });
+    return;
+  }
+  if (status.done && status.error) {
+    emit({ phase: 'error', progress: status.progress || 0, message: status.error, ...jobMeta });
+    return;
+  }
+  emit({
+    phase: 'cancelled',
+    progress: status.progress || 0,
+    message: status.message || 'Transcription annulée.',
+    ...jobMeta,
+  });
+}
 
 async function monitorJob(opts: MonitorJobOptions): Promise<void> {
   const monitorKey = opts.persistenceKey || opts.jobId;
@@ -135,6 +204,9 @@ async function monitorJob(opts: MonitorJobOptions): Promise<void> {
   const statusUrl = `${apiBase}/api/status/${opts.jobId}`;
   let consecutiveErrors = 0;
   let lastProgress = 0;
+  let indeterminateStartedAt = opts.persistenceKey
+    ? readJobProgress(opts.persistenceKey)?.indeterminateStartedAt
+    : undefined;
   const emit = (progress: JobProgress) =>
     publishJobProgress(opts.persistenceKey, opts.onProgress, progress);
   const jobMeta = {
@@ -143,26 +215,48 @@ async function monitorJob(opts: MonitorJobOptions): Promise<void> {
     resultSuffix: opts.resultUrlSuffix,
   };
   const waitBeforeRetry = (attempt: number) =>
-    new Promise((resolve) =>
-      setTimeout(resolve, Math.min(30000, 1000 * 2 ** Math.min(attempt - 1, 5))),
-    );
+    new Promise<void>((resolve, reject) => {
+      if (opts.signal?.aborted) {
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
+      let timeout: ReturnType<typeof setTimeout>;
+      const onAbort = () => {
+        clearTimeout(timeout);
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      };
+      timeout = setTimeout(() => {
+        opts.signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, Math.min(30000, 1000 * 2 ** Math.min(attempt - 1, 5)));
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+    });
 
+  const finishCancellation = () => completeCancellation(opts, emit, jobMeta);
   emit({
     phase: 'running',
     progress: lastProgress,
     message: 'Tâche démarrée — attente du statut…',
+    indeterminateStartedAt,
     ...jobMeta,
   });
 
   try {
     while (true) {
-      if (opts.signal?.aborted) throw new Error('Annulé');
+      if (opts.signal?.aborted) {
+        await finishCancellation();
+        return;
+      }
       if (opts.ownerUid && auth.currentUser?.uid !== opts.ownerUid) return;
 
       let statusRes: Response;
       try {
-        statusRes = await apiFetch(statusUrl);
+        statusRes = await apiFetch(statusUrl, { signal: opts.signal });
       } catch {
+        if (opts.signal?.aborted) {
+          await finishCancellation();
+          return;
+        }
         consecutiveErrors += 1;
         emit({
           phase: 'running',
@@ -235,7 +329,20 @@ async function monitorJob(opts: MonitorJobOptions): Promise<void> {
       consecutiveErrors = 0;
       lastProgress = status.progress || 0;
       if (status.done) {
+        if (status.cancelled) {
+          emit({ phase: 'cancelled', progress: lastProgress, message: status.message || 'Transcription annulée.', ...jobMeta });
+          return;
+        }
         if (status.error) throw new Error(status.error || status.message || 'Erreur');
+        const detectedLanguage = status.detected_language?.trim().toLowerCase();
+        const downloadName =
+          opts.saveMeta?.librarySuffix === 'sub_auto'
+            ? buildProcessedOutputFilename(
+                opts.saveMeta.inputFileName,
+                `sub_${detectedLanguage || 'und'}`,
+                opts.resultUrlSuffix,
+              )
+            : opts.downloadName;
         emit({
           phase: 'done',
           progress: lastProgress,
@@ -243,13 +350,38 @@ async function monitorJob(opts: MonitorJobOptions): Promise<void> {
           warning: status.warning,
           downloadUrl: `${apiBase}/api/result/${opts.jobId}${opts.resultUrlSuffix}`,
           ...jobMeta,
+          downloadName,
+          detectedLanguage,
+          linkedVideoId: opts.saveMeta?.linkedVideoId,
         });
         return;
       }
 
+      if (status.indeterminate) {
+        indeterminateStartedAt = indeterminateStartedAt || Date.now();
+        const elapsedSeconds = Math.floor((Date.now() - indeterminateStartedAt) / 1000);
+        const elapsed =
+          elapsedSeconds < 60
+            ? `${elapsedSeconds} s`
+            : `${Math.floor(elapsedSeconds / 60)} min ${elapsedSeconds % 60} s`;
+        emit({
+          phase: 'running',
+          progress: lastProgress,
+          indeterminate: true,
+          indeterminateStartedAt,
+          message: `${status.message || 'Traitement en cours'} — Temps écoulé : ${elapsed}`,
+          warning: status.warning,
+          ...jobMeta,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        continue;
+      }
+
+      indeterminateStartedAt = undefined;
       emit({
         phase: 'running',
         progress: lastProgress,
+        indeterminate: false,
         message: `${lastProgress}% — ${status.message || ''}${formatEta(status.eta_seconds)}`,
         warning: status.warning,
         ...jobMeta,
@@ -257,6 +389,14 @@ async function monitorJob(opts: MonitorJobOptions): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   } catch (error) {
+    if (
+      opts.signal?.aborted &&
+      error instanceof DOMException &&
+      error.name === 'AbortError'
+    ) {
+      await finishCancellation();
+      return;
+    }
     const message = error instanceof Error ? error.message : 'Erreur pendant le suivi de la tâche.';
     emit({
       phase: 'error',
@@ -291,7 +431,11 @@ export async function runJob(opts: RunJobOptions): Promise<void> {
 
   await yieldForPaint();
 
-  const res = await apiFetch(`${apiBase}${opts.endpoint}`, { method: 'POST', body: opts.formData });
+  const res = await apiFetch(`${apiBase}${opts.endpoint}`, {
+    method: 'POST',
+    body: opts.formData,
+    signal: opts.signal,
+  });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || res.statusText || 'Échec du téléversement');
 
@@ -306,5 +450,6 @@ export async function runJob(opts: RunJobOptions): Promise<void> {
     ownerUid: opts.ownerUid,
     onProgress: opts.onProgress,
     signal: opts.signal,
+    saveMeta: opts.saveMeta,
   });
 }

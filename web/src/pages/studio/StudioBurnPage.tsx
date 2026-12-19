@@ -139,7 +139,7 @@ export function StudioBurnPage() {
         filterTypes={picker === 'video' ? ['video'] : ['vtt']}
         onClose={() => setPicker(null)}
         onSelect={(f) => {
-          const src: FileSource = { kind: 'library', libraryId: f.libraryId, name: f.name };
+          const src: FileSource = { kind: 'library', libraryId: f.id, name: f.name };
           if (picker === 'video') setBurnVideo(src);
           else setBurnVtt(src);
         }}

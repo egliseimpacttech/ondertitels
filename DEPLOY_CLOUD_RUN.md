@@ -84,15 +84,15 @@ Optional **translation** models (if omitted, the app uses [defaults in `backend/
 
 | Variable | Purpose |
 |----------|---------|
-| `OPENAI_TRANSLATION_MODEL` | Lingala + DeepL fallbacks (default `gpt-4o-mini`) |
-| `OPENAI_TRANSLATION_MODEL_MG_KG_TS` | Malagasy, Kikongo, Tshiluba (default **`gpt-5.1-chat-latest`**, then `gpt-4.1`, then `gpt-4o` on errors). Legacy: `OPENAI_TRANSLATION_MODEL_KIKONGO`. |
+| `OPENAI_TRANSLATION_MODEL` | OpenAI translations and DeepL fallbacks (default **`gpt-4.1`**) |
+| `OPENAI_TRANSLATION_MODEL_MG_KG_TS` | Lingala, Malagasy, Kikongo, Tshiluba (default **`gpt-4.1`**). Legacy: `OPENAI_TRANSLATION_MODEL_KIKONGO`. |
 
 They do **not** appear in the Cloud Run console until you set them. Add or update after the first deploy:
 
 ```bash
 gcloud run services update ondertitels \
   --region europe-west1 \
-  --update-env-vars OPENAI_TRANSLATION_MODEL=gpt-4o-mini,OPENAI_TRANSLATION_MODEL_MG_KG_TS=gpt-5.1-chat-latest
+  --update-env-vars OPENAI_TRANSLATION_MODEL=gpt-4.1,OPENAI_TRANSLATION_MODEL_MG_KG_TS=gpt-4.1
 ```
 
 To see which models the running revision actually uses (no secrets), call **`GET /api/health`** after sign-in; the JSON includes `translation_models`.

@@ -3,13 +3,11 @@ import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Clapperboard,
   Download,
-  FileAudio,
   FolderOpen,
   Languages,
   LogOut,
   Menu,
   Mic2,
-  PenLine,
   Radio,
   Shield,
   Upload,
@@ -19,7 +17,10 @@ import {
 import { useAuth } from '@/context/AuthContext';
 import { STUDIO_TOOLS } from '@/lib/studio';
 import {
+  abortActiveJob,
   readJobProgress,
+  publishJobProgress,
+  requestJobCancellation,
   resumeJob,
   subscribeJobProgress,
   type JobProgress,
@@ -27,6 +28,7 @@ import {
 import { getBackgroundUploads, subscribeBackgroundUploads } from '@/lib/backgroundUploads';
 import { VIEW_PATHS, type AppView } from '@/types';
 import { Button } from '@/components/ui/Button';
+import { apiBase } from '@/lib/api';
 import { Modal } from '@/components/ui/Modal';
 import {
   getPwaInstallStatus,
@@ -37,9 +39,8 @@ import {
 const NAV: { view: AppView; label: string; hint: string; icon: typeof Mic2 }[] = [
   { view: 'home', label: 'Accueil', hint: 'Studio & outils', icon: Mic2 },
   { view: 'live', label: 'Traduction live', hint: 'Micro → traduction', icon: Radio },
-  { view: 'cinema', label: 'Cinéma', hint: 'Lecture & catalogue', icon: Clapperboard },
-  { view: 'workspace', label: 'Espace de travail', hint: 'Édition VTT / vidéo', icon: PenLine },
-  { view: 'library', label: 'Bibliothèque', hint: 'Fichiers & dossiers', icon: FolderOpen },
+  { view: 'cinema', label: 'Cinéma', hint: 'Catalogue public', icon: Clapperboard },
+  { view: 'library', label: 'Bibliothèque', hint: 'Fichiers & éditeur vidéo', icon: FolderOpen },
   { view: 'admin', label: 'Administration', hint: 'Invitations', icon: Shield },
 ];
 
@@ -47,7 +48,7 @@ const STUDIO_ICONS = {
   upload: Upload,
   transcribe: Mic2,
   translate: Languages,
-  tts: FileAudio,
+  dubbing: Mic2,
   burn: Video,
 } as const;
 
@@ -63,6 +64,8 @@ export function AppShell({ children, cinemaMode }: { children: ReactNode; cinema
   const { cinemaOnly, isAdmin, signOutUser, user } = useAuth();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [translationProgress, setTranslationProgress] = useState<JobProgress | null>(null);
+  const [transcriptionProgress, setTranscriptionProgress] = useState<JobProgress | null>(null);
+  const [transcriptionCancelError, setTranscriptionCancelError] = useState<string | null>(null);
   const [installHelpOpen, setInstallHelpOpen] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
   const installStatus = useSyncExternalStore(
@@ -80,6 +83,51 @@ export function AppShell({ children, cinemaMode }: { children: ReactNode; cinema
   const drawerTitleId = useId();
   const userUid = user?.uid;
   const translationJobKey = userUid ? `translation:${userUid}` : null;
+  const transcriptionJobKey = userUid ? `transcription:${userUid}` : null;
+
+  async function handleTranscriptionCancel() {
+    if (!transcriptionJobKey) return;
+    const currentProgress = transcriptionProgress;
+    if (!currentProgress) return;
+    if (!currentProgress.jobId) {
+      if (!abortActiveJob(transcriptionJobKey)) {
+        setTranscriptionCancelError('Le téléversement en cours n’est plus actif dans cet onglet.');
+        return;
+      }
+      publishJobProgress(transcriptionJobKey, setTranscriptionProgress, {
+        ...currentProgress,
+        phase: 'cancelled',
+        message: 'Téléversement annulé.',
+      });
+      return;
+    }
+    setTranscriptionCancelError(null);
+    try {
+      const status = await requestJobCancellation(currentProgress.jobId);
+      const saved = readJobProgress(transcriptionJobKey) || currentProgress;
+      const phase = status.cancelled
+        ? 'cancelled'
+        : status.done
+          ? status.error
+            ? 'error'
+            : 'done'
+          : 'running';
+      publishJobProgress(transcriptionJobKey, setTranscriptionProgress, {
+        ...saved,
+        phase,
+        progress: status.progress || saved.progress,
+        message: status.message || saved.message,
+        downloadUrl:
+          phase === 'done'
+            ? `${apiBase}/api/result/${currentProgress.jobId}${saved.resultSuffix || '.vtt'}`
+            : saved.downloadUrl,
+      });
+    } catch (e) {
+      setTranscriptionCancelError(
+        e instanceof Error ? e.message : 'L’annulation de la transcription a échoué.',
+      );
+    }
+  }
 
   useEffect(() => {
     document.body.classList.toggle('cinema-mode', !!cinemaMode);
@@ -104,6 +152,19 @@ export function AppShell({ children, cinemaMode }: { children: ReactNode; cinema
   }, [translationJobKey, userUid]);
 
   useEffect(() => {
+    if (!transcriptionJobKey || !userUid) {
+      setTranscriptionProgress(null);
+      return;
+    }
+
+    const handleProgress = (progress: JobProgress | null) => setTranscriptionProgress(progress);
+    handleProgress(readJobProgress(transcriptionJobKey));
+    const unsubscribe = subscribeJobProgress(transcriptionJobKey, handleProgress);
+    resumeJob(transcriptionJobKey, userUid, handleProgress);
+    return unsubscribe;
+  }, [transcriptionJobKey, userUid]);
+
+  useEffect(() => {
     if (!drawerOpen) return;
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -119,6 +180,7 @@ export function AppShell({ children, cinemaMode }: { children: ReactNode; cinema
 
   const items = NAV.filter((item) => {
     if (cinemaOnly && item.view !== 'cinema') return false;
+    if (!cinemaOnly && item.view === 'cinema') return false;
     if (item.view === 'admin' && !isAdmin) return false;
     return true;
   });
@@ -242,6 +304,19 @@ export function AppShell({ children, cinemaMode }: { children: ReactNode; cinema
             Traduction en cours — {translationProgress.message}
           </span>
           <NavLink to="/accueil/traduire">Voir le résultat</NavLink>
+        </div>
+      ) : null}
+      {(transcriptionProgress?.phase === 'running' || transcriptionProgress?.phase === 'uploading') &&
+      location.pathname !== '/accueil/transcription' ? (
+        <div className="background-job-banner" role="status" aria-live="polite">
+          <span>
+            Transcription en cours — {transcriptionProgress.message}
+          </span>
+          <NavLink to="/accueil/transcription">Voir le résultat</NavLink>
+          <Button size="sm" variant="danger" onClick={() => void handleTranscriptionCancel()}>
+            Arrêter
+          </Button>
+          {transcriptionCancelError ? <span role="alert">{transcriptionCancelError}</span> : null}
         </div>
       ) : null}
       {backgroundUploads.map((upload) => (

@@ -7,6 +7,7 @@ type Props = {
   error?: string | null;
   onDownload?: () => void | Promise<void>;
   onSaveToLibrary?: () => void | Promise<void>;
+  onCancel?: () => void | Promise<void>;
   downloadLabel?: string;
 };
 
@@ -15,6 +16,7 @@ export function JobResult({
   error,
   onDownload,
   onSaveToLibrary,
+  onCancel,
   downloadLabel = 'Télécharger',
 }: Props) {
   const [actionError, setActionError] = useState<string | null>(null);
@@ -38,6 +40,10 @@ export function JobResult({
 
   if (progress.phase === 'error') {
     return <div className="message error">{progress.message}</div>;
+  }
+
+  if (progress.phase === 'cancelled') {
+    return <div className="message">{progress.message || 'Tâche annulée.'}</div>;
   }
 
   if (progress.phase === 'done') {
@@ -69,10 +75,16 @@ export function JobResult({
         <span className="spinner" aria-hidden />
         <span>En cours…</span>
       </div>
-      <div className={`progress-bar ${progress.progress <= 0 ? 'waiting' : ''}`}>
+      <div className={`progress-bar ${progress.indeterminate || progress.progress <= 0 ? 'waiting' : ''}`}>
         <div className="progress-fill" style={{ width: `${Math.max(progress.progress, 0)}%` }} />
       </div>
       <div className="progress-msg">{progress.message}</div>
+      {onCancel ? (
+        <Button size="sm" variant="danger" onClick={() => void runAction(onCancel)}>
+          Annuler
+        </Button>
+      ) : null}
+      {actionError ? <div className="message error" role="alert">{actionError}</div> : null}
     </div>
   );
 }

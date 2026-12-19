@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { FileAudio, Languages, Mic2, Upload, Video } from 'lucide-react';
+import { Languages, Mic2, Upload, Video } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { STUDIO_TOOLS } from '@/lib/studio';
 
@@ -7,7 +7,7 @@ const ICONS = {
   upload: Upload,
   transcribe: Mic2,
   translate: Languages,
-  tts: FileAudio,
+  dubbing: Mic2,
   burn: Video,
 } as const;
 
@@ -23,7 +23,7 @@ export function HomePage() {
         <p className="hero-kicker">Studio</p>
         <h1>Accueil</h1>
         <p>
-          Choisissez un outil pour transcrire, traduire, générer la voix ou incruster les
+          Choisissez un outil pour transcrire, traduire, enregistrer une voix ou incruster les
           sous-titres.
         </p>
       </motion.section>

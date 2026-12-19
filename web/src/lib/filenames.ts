@@ -11,7 +11,10 @@ export function buildProcessedOutputFilename(
   librarySuffix: string,
   extWithDot: string,
 ): string {
-  const stem = libraryNameStemFromInput(inputFileName);
+  let stem = libraryNameStemFromInput(inputFileName);
+  if (librarySuffix.startsWith('sub_')) {
+    stem = stem.replace(/_sub_[a-z]{2,3}(?:_[a-z]{2,3})*(?: \(\d+\))?$/i, '');
+  }
   const suf = String(librarySuffix || 'output').replace(/[<>:"/\\|?*\x00-\x1f\s]+/g, '_');
   const e = (extWithDot || '.vtt').startsWith('.') ? extWithDot : `.${extWithDot}`;
   return `${stem || 'file'}_${suf}${e}`;

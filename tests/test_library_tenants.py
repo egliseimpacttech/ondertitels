@@ -221,3 +221,32 @@ def test_ministry_migrates_legacy_gcs_index_to_tenant_index(local_library, monke
     assert set(migrated_index["files"]) == {"legacy-file-id", "tenant-file-id"}
     assert migrated_index["_legacy_index_migrated"] is True
     assert stored["library/index.json"] == legacy_index
+
+
+def test_generated_subtitle_keeps_existing_video_language_link(local_library):
+    video = library.upload_file(b"video", "sermon.mp4")
+    original = library.upload_file(b"original subtitle", "sermon_sub_fr.vtt")
+    assert library.attach_generated_subtitle(video["id"], original["id"], ["fr"])
+    assert library.preserve_linked_subtitle_filename("sermon_sub_fr.vtt") == "sermon_sub_fr (2).vtt"
+    generated = library.upload_file(b"new subtitle", "sermon_sub_fr (2).vtt")
+
+    assert library.attach_generated_subtitle(video["id"], generated["id"], ["fr"])
+
+    video_entry = library.get_file_entry(video["id"])
+    assert video_entry["cinema_subtitles"]["fr"] == original["id"]
+    assert library.get_file_entry(generated["id"])["linked_video_id"] == video["id"]
+    generated_listing = next(
+        item for item in library.list_folder()["files"] if item["id"] == generated["id"]
+    )
+    assert generated_listing["linked_video_id"] == video["id"]
+
+
+def test_subtitle_filename_links_unique_video_in_same_folder(local_library):
+    video = library.upload_file(b"video", "sermon.mp4", "sermons")
+    subtitle = library.upload_file(b"subtitle", "sermon_sub_nl.vtt", "sermons")
+
+    assert library.link_subtitle_by_filename(subtitle["id"])
+    assert library.get_file_entry(video["id"])["cinema_subtitles"]["nl"] == subtitle["id"]
+
+    unrelated = library.upload_file(b"subtitle", "another_sub_en.vtt", "sermons")
+    assert not library.link_subtitle_by_filename(unrelated["id"])

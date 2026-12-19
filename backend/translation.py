@@ -13,8 +13,8 @@ from .config import (
     OPENAI_TRANSLATION_MODEL_MG_KG_TS,
 )
 
-# Use full gpt-4o-class model + French-unknown-word rule for these targets
-OPENAI_STRONG_AFRICAN_LANGS = frozenset({"mg", "kg", "ts"})
+# Premium model + French-unknown-word rule for these targets
+OPENAI_STRONG_AFRICAN_LANGS = frozenset({"mg", "kg", "ts", "ln"})
 LINGALA_TRANSLATION_CONCURRENCY = 3
 OPENAI_TRANSLATION_TIMEOUT_SECONDS = 60
 

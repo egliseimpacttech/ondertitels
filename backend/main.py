@@ -10,6 +10,8 @@ import re
 import subprocess
 import shutil
 import threading
+import tempfile
+import time
 import urllib.request
 import zipfile
 import uuid
@@ -49,11 +51,10 @@ from openai import OpenAI
 from backend import config
 from backend.transcription import (
     _elevenlabs_transcribe_file,
-    transcribe_audio_chunk,
+    _normalize_language_code,
     transcribe_file,
 )
-from backend.huggingface_asr import hf_transcribe_file
-from backend.local_asr import local_asr_available, local_transcribe_file, warm_local_asr
+from backend.local_asr import local_asr_available, warm_local_asr
 from backend.local_translate import local_translate_available, local_translate_text, ollama_available
 from backend.translation import translate_segments
 from backend.vtt_generator import generate_vtt
@@ -434,6 +435,8 @@ async def _storage_limit_handler(request: Request, exc: library.StorageLimitExce
 
 # In-memory progress per job: { job_id: { progress, message, done, error?, eta_seconds? } }
 job_progress: dict[str, dict] = {}
+_job_cancel_events: dict[str, threading.Event] = {}
+_job_cancel_lock = threading.Lock()
 _active_library_compressions: set[str] = set()
 _active_library_compressions_lock = threading.Lock()
 _LOCAL_JOBS_DIR = config.OUTPUT_DIR / "jobs"
@@ -466,8 +469,41 @@ def _persist_job_progress(job_id: str, payload: dict) -> None:
 
 
 def set_job_progress(job_id: str, payload: dict) -> None:
+    with _job_cancel_lock:
+        cancel_event = _job_cancel_events.get(job_id)
+        if payload.get("cancelled") and cancel_event is not None:
+            cancel_event.set()
+        elif cancel_event is not None and cancel_event.is_set():
+            return
+    current = job_progress.get(job_id)
+    if current and current.get("cancelled") and not payload.get("cancelled"):
+        return
+    if current and current.get("cancellable") and not payload.get("cancellable"):
+        payload = {**payload, "cancellable": True}
     job_progress[job_id] = payload
     _persist_job_progress(job_id, payload)
+
+
+def _job_is_cancelled(job_id: str) -> bool:
+    with _job_cancel_lock:
+        event = _job_cancel_events.setdefault(job_id, threading.Event())
+        if event.is_set():
+            return True
+    current = job_progress.get(job_id)
+    if current and current.get("cancelled"):
+        event.set()
+        return True
+
+    try:
+        blob = _get_gcs_bucket().blob(f"jobs/{job_id}.json")
+        persisted = json.loads(blob.download_as_bytes().decode("utf-8"))
+    except Exception:
+        return False
+    if isinstance(persisted, dict) and persisted.get("cancelled"):
+        event.set()
+        job_progress[job_id] = persisted
+        return True
+    return False
 
 
 def _load_persisted_job_progress(job_id: str) -> dict | None:
@@ -752,6 +788,13 @@ def _cinema_catalog_row(file_id: str, finfo: dict, cover_ids: set[str]) -> dict 
             "name": config.TARGET_LANGUAGES.get(lang, lang.upper()),
             "vtt_id": vtt_id,
         })
+    audio_languages = [
+        {
+            "code": lang,
+            "name": config.TARGET_LANGUAGES.get(lang, lang.upper()),
+        }
+        for lang in (finfo.get("cinema_audio_dubs") or {})
+    ]
     cover_path = _cinema_cover_jpg_path(file_id)
     has_cover = (
         bool(finfo.get("cinema_has_cover"))
@@ -768,6 +811,7 @@ def _cinema_catalog_row(file_id: str, finfo: dict, cover_ids: set[str]) -> dict 
         "description": desc,
         "cover_url": f"/api/cinema/cover/{file_id}?v={int(updated_at * 1000)}" if has_cover else None,
         "languages": languages if t == "video" else [],
+        "audio_languages": audio_languages if t == "video" else [],
         "updated_at": updated_at,
     }
 
@@ -813,6 +857,10 @@ def _public_cinema_video_rows(tenant_id: str, token: str) -> list[dict]:
                 {"code": language["code"], "name": language["name"]}
                 for language in row["languages"]
             ]
+            row["audio_languages"] = [
+                {"code": language["code"], "name": language["name"]}
+                for language in row["audio_languages"]
+            ]
             row.pop("updated_at", None)
             videos.append(row)
         videos.sort(key=lambda item: (item.get("title") or item.get("name") or "").lower())
@@ -836,17 +884,83 @@ def _public_cinema_vtt_text(tenant_id: str, token: str, video_id: str, lang: str
     return data.decode("utf-8", errors="replace")
 
 
-def _estimate_transcription_seconds(file_path: Path) -> int:
-    """Rough estimate: based on file size (audio ~1 MB/min, transcription ~1x realtime)."""
-    try:
-        size_mb = file_path.stat().st_size / (1024 * 1024)
-    except OSError:
-        return 180  # default 3 min
-    # MP4 can be large (video); MP3 ~1 MB/min. Use conservative estimate.
-    if file_path.suffix.lower() == ".mp4":
-        size_mb = min(size_mb / 10, size_mb)  # assume video is larger than audio
-    est = int(size_mb * 50)  # ~50 sec per MB
-    return max(60, min(est, 900))  # between 1 min and 15 min
+def _cinema_audio_dub_entry(video_id: str, language: str) -> tuple[str, dict]:
+    video = library.get_file_entry(video_id)
+    if not video or not video.get("cinema_public") or video.get("type") != "video":
+        raise HTTPException(404, "Audio dub not found.")
+    audio_id = (video.get("cinema_audio_dubs") or {}).get(language.lower())
+    audio = library.get_file_entry(audio_id) if audio_id else None
+    if not audio or audio.get("type") != "audio":
+        raise HTTPException(404, "Audio dub not found.")
+    return audio_id, audio
+
+
+def _audio_media_type(filename: str) -> str:
+    return {
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".m4a": "audio/mp4",
+        ".webm": "audio/webm",
+        ".ogg": "audio/ogg",
+    }.get(Path(filename).suffix.lower(), "application/octet-stream")
+
+
+def _stream_library_audio(
+    file_id: str,
+    file_info: dict,
+    response_headers: dict[str, str] | None = None,
+):
+    filename = file_info.get("name", "audio")
+    media_type = _audio_media_type(filename)
+    headers = response_headers or {"Cache-Control": "private, no-store"}
+    if library.is_gcs_active():
+        return RedirectResponse(
+            url=_signed_gcs_get_url(
+                library.file_storage_blob_name(file_id),
+                expires_seconds=1800,
+                response_type=media_type,
+                response_disposition="inline",
+            ),
+            status_code=307,
+            headers=headers,
+        )
+    result = library.get_file_path(file_id)
+    if not result:
+        raise HTTPException(404, "Audio not found.")
+    file_path, filename = result
+    return FileResponse(
+        path=file_path,
+        media_type=media_type,
+        headers={
+            **headers,
+            "Content-Disposition": f'inline; filename="{filename}"',
+        },
+    )
+
+
+def _set_transcription_progress(job_id: str, percent: int, message: str) -> None:
+    lowered = message.lower()
+    indeterminate = any(
+        stage in lowered
+        for stage in (
+            "transcrib",
+            "extracting audio",
+            "isolating voice",
+            "downloading from storage",
+            "copying from library",
+        )
+    )
+    set_job_progress(
+        job_id,
+        {
+            "progress": percent,
+            "message": message,
+            "done": False,
+            "error": None,
+            "eta_seconds": None,
+            "indeterminate": indeterminate,
+        },
+    )
 
 
 def _get_gcs_bucket():
@@ -867,17 +981,28 @@ def _require_tenant_processing_object(request: Request, object_name: str) -> Non
         raise HTTPException(403, "This uploaded object does not belong to your church.")
 
 
-def _signed_gcs_get_url(blob_name: str, expires_seconds: int = 1800) -> str:
+def _signed_gcs_get_url(
+    blob_name: str,
+    expires_seconds: int = 1800,
+    response_type: str | None = None,
+    response_disposition: str | None = None,
+) -> str:
     """Generate temporary signed GET URL for streaming files directly from GCS."""
     bucket = _get_gcs_bucket()
     blob = bucket.blob(blob_name)
     if not blob.exists():
         raise HTTPException(404, "File not found")
+    response_options = {}
+    if response_type:
+        response_options["response_type"] = response_type
+    if response_disposition:
+        response_options["response_disposition"] = response_disposition
     try:
         return blob.generate_signed_url(
             version="v4",
             expiration=expires_seconds,
             method="GET",
+            **response_options,
         )
     except Exception as e:
         msg = str(e).lower()
@@ -898,6 +1023,7 @@ def _signed_gcs_get_url(blob_name: str, expires_seconds: int = 1800) -> str:
             method="GET",
             access_token=creds.token,
             service_account_email=sa_email,
+            **response_options,
         )
 
 
@@ -972,6 +1098,51 @@ def _run_vtt_generation_step(segments: list[dict], translations: dict[str, list[
     on_progress(100, "Done.")
 
 
+def _transcribe_with_cancellation(job_id: str, *args) -> list[dict] | None:
+    """Wait for the provider call while allowing the background job to be cancelled."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(transcribe_file, *args)
+    deadline = time.monotonic() + TRANSCRIPTION_TIMEOUT_SECONDS
+    try:
+        while True:
+            if _job_is_cancelled(job_id):
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                set_job_progress(
+                    job_id,
+                    {
+                        "progress": 10,
+                        "message": "Transcription timed out.",
+                        "done": True,
+                        "error": "Transcription took longer than 15 minutes.",
+                    },
+                )
+                return None
+            try:
+                return future.result(timeout=min(2, remaining))
+            except FuturesTimeoutError:
+                continue
+            except Exception as exc:
+                if not _job_is_cancelled(job_id):
+                    set_job_progress(
+                        job_id,
+                        {
+                            "progress": 10,
+                            "message": "Transcription failed.",
+                            "done": True,
+                            "error": str(exc),
+                        },
+                    )
+                return None
+    finally:
+        if future.done():
+            pool.shutdown(wait=True)
+        else:
+            future.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+
+
 def _run_pipeline(
     job_id: str,
     upload_path: Path,
@@ -1027,51 +1198,141 @@ def _run_transcription_only(
 ):
     """Run transcription only (no translation) → VTT with original text."""
     try:
+        if _job_is_cancelled(job_id):
+            return
         if upload_path.suffix.lower() == ".mp4":
             on_progress(5, "Extracting audio from video…")
         if use_voice_isolation:
             on_progress(8, "Isolating voice (optional)…")
         on_progress(10, "Transcribing… (OpenAI Whisper, ElevenLabs as fallback)")
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(
-                transcribe_file,
-                upload_path,
-                config.ELEVENLABS_API_KEY,
-                "scribe_v2",
-                use_voice_isolation,
-                config.VOICE_ISOLATION_API_KEY,
-                config.OPENAI_API_KEY,
-            )
-            try:
-                segments = future.result(timeout=TRANSCRIPTION_TIMEOUT_SECONDS)
-            except FuturesTimeoutError:
-                set_job_progress(job_id, {
-                    "progress": 10,
-                    "message": "Transcription timed out.",
-                    "done": True,
-                    "error": "Transcription took longer than 15 minutes.",
-                })
-                return
-            except Exception as e:
-                set_job_progress(job_id, {
-                    "progress": 10,
-                    "message": "Transcription failed.",
-                    "done": True,
-                    "error": str(e),
-                })
-                return
+        segments = _transcribe_with_cancellation(
+            job_id,
+            upload_path,
+            config.ELEVENLABS_API_KEY,
+            "scribe_v2",
+            use_voice_isolation,
+            config.VOICE_ISOLATION_API_KEY,
+            config.OPENAI_API_KEY,
+        )
+        if _job_is_cancelled(job_id):
+            return
+        if segments is None:
+            return
         if not segments:
             set_job_progress(job_id, {"progress": 0, "message": "Transcription failed.", "done": True, "error": "No segments."})
+            return
+        detected_language = None
+        for segment in segments:
+            detected_language = _normalize_language_code(segment.get("language"))
+            if detected_language:
+                break
+        if _job_is_cancelled(job_id):
             return
         on_progress(90, "Generating VTT file…")
         # Generate VTT with only original text (no translations)
         translations = {"original": [s["text"] for s in segments]}
         generate_vtt(segments, translations, out_path)
+        if _job_is_cancelled(job_id):
+            out_path.unlink(missing_ok=True)
+            return
         _persist_job_output_to_gcs(out_path)
         on_progress(100, "Done.")
-        set_job_progress(job_id, {"progress": 100, "message": "Done.", "done": True, "error": None})
+        set_job_progress(
+            job_id,
+            {
+                "progress": 100,
+                "message": "Done.",
+                "done": True,
+                "error": None,
+                "detected_language": detected_language,
+            },
+        )
     except Exception as e:
+        if _job_is_cancelled(job_id):
+            return
         set_job_progress(job_id, {"progress": job_progress.get(job_id, {}).get("progress", 0), "message": str(e), "done": True, "error": str(e)})
+
+
+def _run_transcription_only_from_gcs_video(
+    job_id: str,
+    source_url: str,
+    out_path: Path,
+    use_voice_isolation: bool,
+    on_progress,
+):
+    """Extract audio from a GCS video URL without caching the full video locally."""
+    audio_path = config.UPLOAD_DIR / f"{job_id}_audio.mp3"
+    try:
+        if _job_is_cancelled(job_id):
+            return
+        on_progress(5, "Extracting audio from Library video…")
+        command = [
+            "ffmpeg",
+            "-nostdin",
+            "-y",
+            "-i",
+            source_url,
+            "-vn",
+            "-acodec",
+            "libmp3lame",
+            "-ab",
+            "128k",
+            "-ar",
+            "44100",
+            str(audio_path),
+        ]
+        with tempfile.TemporaryFile() as stderr_file:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+            )
+            deadline = time.monotonic() + TRANSCRIPTION_TIMEOUT_SECONDS
+            while process.poll() is None:
+                if _job_is_cancelled(job_id):
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                    return
+                if time.monotonic() >= deadline:
+                    process.kill()
+                    process.wait()
+                    raise subprocess.TimeoutExpired(command, TRANSCRIPTION_TIMEOUT_SECONDS)
+                time.sleep(1)
+            stderr_file.seek(0)
+            stderr = stderr_file.read().decode("utf-8", errors="replace")
+        if process.returncode:
+            detail = stderr.strip().splitlines()
+            raise subprocess.CalledProcessError(
+                process.returncode,
+                command,
+                stderr=stderr.encode("utf-8"),
+            )
+        if _job_is_cancelled(job_id):
+            return
+        _run_transcription_only(job_id, audio_path, out_path, use_voice_isolation, on_progress)
+    except subprocess.TimeoutExpired:
+        if _job_is_cancelled(job_id):
+            return
+        message = "Audio extraction from the Library video timed out."
+        set_job_progress(job_id, {"progress": 5, "message": message, "done": True, "error": message})
+    except subprocess.CalledProcessError as exc:
+        if _job_is_cancelled(job_id):
+            return
+        detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
+        message = f"Could not extract audio from the Library video: {detail[-1] if detail else 'ffmpeg failed.'}"
+        logger.error("GCS video audio extraction failed for job %s: %s", job_id, message)
+        set_job_progress(job_id, {"progress": 5, "message": message, "done": True, "error": message})
+    except Exception as exc:
+        if _job_is_cancelled(job_id):
+            return
+        logger.exception("GCS video transcription failed for job %s", job_id)
+        set_job_progress(job_id, {"progress": 5, "message": str(exc), "done": True, "error": str(exc)})
+    finally:
+        audio_path.unlink(missing_ok=True)
 
 
 def _run_transcription_text_only(
@@ -1083,40 +1344,27 @@ def _run_transcription_text_only(
 ):
     """Run transcription only → plain text file (TXT)."""
     try:
+        if _job_is_cancelled(job_id):
+            return
         if upload_path.suffix.lower() == ".mp4":
             on_progress(5, "Extracting audio from video…")
         if use_voice_isolation:
             on_progress(8, "Isolating voice (optional)…")
         on_progress(10, "Transcribing… (OpenAI Whisper, ElevenLabs as fallback)")
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(
-                transcribe_file,
-                upload_path,
-                config.ELEVENLABS_API_KEY,
-                "scribe_v2",
-                use_voice_isolation,
-                config.VOICE_ISOLATION_API_KEY,
-                config.OPENAI_API_KEY,
-            )
-            try:
-                segments = future.result(timeout=TRANSCRIPTION_TIMEOUT_SECONDS)
-            except FuturesTimeoutError:
-                set_job_progress(job_id, {
-                    "progress": 10,
-                    "message": "Transcription timed out.",
-                    "done": True,
-                    "error": "Transcription took longer than 15 minutes.",
-                })
-                return
-            except Exception as e:
-                set_job_progress(job_id, {
-                    "progress": 10,
-                    "message": "Transcription failed.",
-                    "done": True,
-                    "error": str(e),
-                })
-                return
+        segments = _transcribe_with_cancellation(
+            job_id,
+            upload_path,
+            config.ELEVENLABS_API_KEY,
+            "scribe_v2",
+            use_voice_isolation,
+            config.VOICE_ISOLATION_API_KEY,
+            config.OPENAI_API_KEY,
+        )
+        if _job_is_cancelled(job_id):
+            return
+        if segments is None:
+            return
 
         if not segments:
             set_job_progress(job_id, {"progress": 0, "message": "Transcription failed.", "done": True, "error": "No segments."})
@@ -1126,11 +1374,16 @@ def _run_transcription_text_only(
         text = "\n".join([(s.get("text") or "").strip() for s in segments if (s.get("text") or "").strip()]).strip()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(text + ("\n" if text else ""), encoding="utf-8")
+        if _job_is_cancelled(job_id):
+            out_path.unlink(missing_ok=True)
+            return
         _persist_job_output_to_gcs(out_path)
 
         on_progress(100, "Done.")
         set_job_progress(job_id, {"progress": 100, "message": "Done.", "done": True, "error": None})
     except Exception as e:
+        if _job_is_cancelled(job_id):
+            return
         set_job_progress(job_id, {"progress": job_progress.get(job_id, {}).get("progress", 0), "message": str(e), "done": True, "error": str(e)})
 
 
@@ -1396,23 +1649,17 @@ async def api_health_check():
         },
         "live_asr": {
             "local_inference": config.LOCAL_INFERENCE,
-            "local_whisper_model": config.LOCAL_WHISPER_MODEL if config.LOCAL_INFERENCE else None,
             "ollama_base_url": config.OLLAMA_BASE_URL if config.LOCAL_INFERENCE else None,
             "ollama_model": config.OLLAMA_TRANSLATE_MODEL if config.LOCAL_INFERENCE else None,
             "ollama_auth": bool(config.OLLAMA_API_TOKEN) if config.LOCAL_INFERENCE else False,
-            "provider_order": [
-                "local_faster_whisper",
-                "huggingface",
-                "openai",
-                "elevenlabs",
-            ],
+            "provider_order": ["elevenlabs_scribe_v2"],
             "translate_order": [
                 "ollama_qwen",
                 "nllb",
                 "deepl_openai",
             ],
-            "huggingface_model": config.HUGGINGFACE_ASR_MODEL if config.HUGGINGFACE_API_TOKEN else None,
-            "fallback": "elevenlabs",
+            "elevenlabs_model": "scribe_v2",
+            "fallback": None,
         },
     }
 
@@ -1446,6 +1693,32 @@ async def get_status(request: Request, job_id: str):
             raise HTTPException(404, "Job not found.")
         return persisted
     return job_progress[job_id]
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_background_job(job_id: str):
+    """Request cancellation of a running background job."""
+    status = job_progress.get(job_id) or _load_persisted_job_progress(job_id)
+    if not status:
+        raise HTTPException(404, "Job not found.")
+    if not status.get("cancellable"):
+        raise HTTPException(400, "Cancellation is not supported for this job.")
+    if status.get("done"):
+        return status
+
+    with _job_cancel_lock:
+        event = _job_cancel_events.setdefault(job_id, threading.Event())
+        event.set()
+    cancelled_status = {
+        **status,
+        "message": "Tâche annulée. La requête de transcription déjà envoyée peut encore se terminer.",
+        "done": True,
+        "cancelled": True,
+        "error": None,
+        "eta_seconds": None,
+    }
+    set_job_progress(job_id, cancelled_status)
+    return cancelled_status
 
 
 @app.post("/api/upload")
@@ -1568,22 +1841,11 @@ async def transcribe_only(request: Request, file: UploadFile = File(...), isolat
     except Exception as e:
         raise HTTPException(500, f"Upload failed: {e}")
 
-    estimated_sec = _estimate_transcription_seconds(upload_path)
-
     def on_progress(percent: int, message: str, eta_seconds: int | None = None):
-        eta = eta_seconds
-        if eta is None and percent < 100 and estimated_sec:
-            eta = max(0, int(estimated_sec * (1 - percent / 100)))
-        set_job_progress(job_id, {
-            "progress": percent,
-            "message": message,
-            "done": False,
-            "error": None,
-            "eta_seconds": eta if percent < 100 else None,
-        })
+        _set_transcription_progress(job_id, percent, message)
 
     use_voice_isolation = str(isolate_voice).lower() in ("1", "true", "yes", "on")
-    set_job_progress(job_id, {"progress": 0, "message": "Starting…", "done": False, "error": None, "eta_seconds": estimated_sec})
+    set_job_progress(job_id, {"progress": 0, "message": "Starting…", "done": False, "error": None, "eta_seconds": None, "cancellable": True})
     asyncio.create_task(asyncio.to_thread(_run_transcription_only, job_id, upload_path, out_path, use_voice_isolation, on_progress))
 
     return {"job_id": job_id, "status_url": f"/api/status/{job_id}"}
@@ -1600,40 +1862,54 @@ async def transcribe_only_from_library(
     Step 1: Transcribe a file that already exists in Library (no browser re-upload).
     Returns job_id; poll /api/status/{job_id}; download VTT from /api/result/{job_id}.vtt
     """
-    lib = library.get_file_path(file_id)
-    if not lib:
+    entry = library.get_file_entry(file_id)
+    if not entry:
         raise HTTPException(404, "File not found")
-    lib_path, filename = lib
+    filename = entry.get("name") or ""
 
     suffix = Path(filename).suffix.lower()
     if suffix not in (".mp4", ".mp3", ".mpeg", ".wav", ".m4a"):
         raise HTTPException(400, "Only MP4, MP3, WAV, or M4A allowed.")
 
     job_id = str(uuid.uuid4())
-    upload_path = config.UPLOAD_DIR / f"{job_id}{suffix}"
     out_path = config.OUTPUT_DIR / f"{job_id}.vtt"
+    use_voice_isolation = str(isolate_voice).lower() in ("1", "true", "yes", "on")
+
+    if library.is_gcs_active() and suffix == ".mp4":
+        source_url = _signed_gcs_get_url(
+            library.file_storage_blob_name(file_id),
+            expires_seconds=TRANSCRIPTION_TIMEOUT_SECONDS + 600,
+        )
+        set_job_progress(job_id, {"progress": 0, "message": "Starting…", "done": False, "error": None, "eta_seconds": None, "cancellable": True})
+        asyncio.create_task(
+            asyncio.to_thread(
+                _run_transcription_only_from_gcs_video,
+                job_id,
+                source_url,
+                out_path,
+                use_voice_isolation,
+                lambda percent, message: _set_transcription_progress(
+                    job_id, percent, message
+                ),
+            )
+        )
+        return {"job_id": job_id, "status_url": f"/api/status/{job_id}"}
+
+    lib = library.get_file_path(file_id)
+    if not lib:
+        raise HTTPException(404, "File not found")
+    lib_path, _ = lib
+    upload_path = config.UPLOAD_DIR / f"{job_id}{suffix}"
 
     try:
         shutil.copyfile(str(lib_path), str(upload_path))
     except Exception as e:
         raise HTTPException(500, f"Copy from Library failed: {e}")
 
-    estimated_sec = _estimate_transcription_seconds(upload_path)
-
     def on_progress(percent: int, message: str, eta_seconds: int | None = None):
-        eta = eta_seconds
-        if eta is None and percent < 100 and estimated_sec:
-            eta = max(0, int(estimated_sec * (1 - percent / 100)))
-        set_job_progress(job_id, {
-            "progress": percent,
-            "message": message,
-            "done": False,
-            "error": None,
-            "eta_seconds": eta if percent < 100 else None,
-        })
+        _set_transcription_progress(job_id, percent, message)
 
-    use_voice_isolation = str(isolate_voice).lower() in ("1", "true", "yes", "on")
-    set_job_progress(job_id, {"progress": 0, "message": "Starting…", "done": False, "error": None, "eta_seconds": estimated_sec})
+    set_job_progress(job_id, {"progress": 0, "message": "Starting…", "done": False, "error": None, "eta_seconds": None, "cancellable": True})
     asyncio.create_task(asyncio.to_thread(_run_transcription_only, job_id, upload_path, out_path, use_voice_isolation, on_progress))
     return {"job_id": job_id, "status_url": f"/api/status/{job_id}"}
 
@@ -1663,22 +1939,11 @@ async def transcribe_text_only(
     except Exception as e:
         raise HTTPException(500, f"Upload failed: {e}")
 
-    estimated_sec = _estimate_transcription_seconds(upload_path)
-
     def on_progress(percent: int, message: str, eta_seconds: int | None = None):
-        eta = eta_seconds
-        if eta is None and percent < 100 and estimated_sec:
-            eta = max(0, int(estimated_sec * (1 - percent / 100)))
-        set_job_progress(job_id, {
-            "progress": percent,
-            "message": message,
-            "done": False,
-            "error": None,
-            "eta_seconds": eta if percent < 100 else None,
-        })
+        _set_transcription_progress(job_id, percent, message)
 
     use_voice_isolation = str(isolate_voice).lower() in ("1", "true", "yes", "on")
-    set_job_progress(job_id, {"progress": 0, "message": "Starting…", "done": False, "error": None, "eta_seconds": estimated_sec})
+    set_job_progress(job_id, {"progress": 0, "message": "Starting…", "done": False, "error": None, "eta_seconds": None, "cancellable": True})
     asyncio.create_task(asyncio.to_thread(_run_transcription_text_only, job_id, upload_path, out_path, use_voice_isolation, on_progress))
 
     return {"job_id": job_id, "status_url": f"/api/status/{job_id}"}
@@ -1714,6 +1979,8 @@ async def transcribe_text_only_from_library(
 
     def worker() -> None:
         try:
+            if _job_is_cancelled(job_id):
+                return
             set_job_progress(job_id, {
                 "progress": 0,
                 "message": "Copying from library…",
@@ -1722,27 +1989,13 @@ async def transcribe_text_only_from_library(
                 "eta_seconds": None,
             })
             shutil.copyfile(lib_path_str, str(upload_path))
-            estimated_sec = _estimate_transcription_seconds(upload_path)
-
+            if _job_is_cancelled(job_id):
+                upload_path.unlink(missing_ok=True)
+                return
             def on_progress(percent: int, message: str, eta_seconds: int | None = None):
-                eta = eta_seconds
-                if eta is None and percent < 100 and estimated_sec:
-                    eta = max(0, int(estimated_sec * (1 - percent / 100)))
-                set_job_progress(job_id, {
-                    "progress": percent,
-                    "message": message,
-                    "done": False,
-                    "error": None,
-                    "eta_seconds": eta if percent < 100 else None,
-                })
+                _set_transcription_progress(job_id, percent, message)
 
-            set_job_progress(job_id, {
-                "progress": 0,
-                "message": "Starting…",
-                "done": False,
-                "error": None,
-                "eta_seconds": estimated_sec,
-            })
+            _set_transcription_progress(job_id, 0, "Starting…")
             _run_transcription_text_only(job_id, upload_path, out_path, use_voice_isolation, on_progress)
         except Exception as e:
             logger.exception("transcribe-text-library worker failed")
@@ -1760,6 +2013,7 @@ async def transcribe_text_only_from_library(
         "done": False,
         "error": None,
         "eta_seconds": None,
+        "cancellable": True,
     })
     asyncio.create_task(asyncio.to_thread(worker))
     return {"job_id": job_id, "status_url": f"/api/status/{job_id}"}
@@ -1902,7 +2156,7 @@ async def burn_into_video_gcs(
         })
 
     # Important: return quickly (avoid request timeouts for large GCS downloads).
-    set_job_progress(job_id, {"progress": 0, "message": "Queued…", "done": False, "error": None, "eta_seconds": None})
+    set_job_progress(job_id, {"progress": 0, "message": "Queued…", "done": False, "error": None, "eta_seconds": None, "cancellable": True})
 
     def _download_and_burn():
         try:
@@ -1981,12 +2235,10 @@ async def transcribe_only_gcs(
     use_voice_isolation = str(isolate_voice).lower() in ("1", "true", "yes", "on")
 
     def worker() -> None:
-        estimated_sec = 180
         try:
-            set_job_progress(
-                job_id,
-                {"progress": 0, "message": "Downloading from storage…", "done": False, "error": None, "eta_seconds": None},
-            )
+            if _job_is_cancelled(job_id):
+                return
+            _set_transcription_progress(job_id, 0, "Downloading from storage…")
             bucket = _get_gcs_bucket()
             blob = bucket.blob(object_name)
             if not blob.exists():
@@ -2001,33 +2253,15 @@ async def transcribe_only_gcs(
                     },
                 )
                 return
-            try:
-                if blob.size:
-                    size_mb = float(blob.size) / (1024 * 1024)
-                    if suffix == ".mp4":
-                        size_mb = min(size_mb / 10, size_mb)
-                    estimated_sec = max(60, min(int(size_mb * 50), 900))
-            except Exception:
-                pass
-
             blob.download_to_filename(str(upload_path))
+            if _job_is_cancelled(job_id):
+                upload_path.unlink(missing_ok=True)
+                return
 
             def on_progress(percent: int, message: str, eta_seconds: int | None = None):
-                eta = eta_seconds
-                if eta is None and percent < 100 and estimated_sec:
-                    eta = max(0, int(estimated_sec * (1 - percent / 100)))
-                set_job_progress(job_id, {
-                    "progress": percent,
-                    "message": message,
-                    "done": False,
-                    "error": None,
-                    "eta_seconds": eta if percent < 100 else None,
-                })
+                _set_transcription_progress(job_id, percent, message)
 
-            set_job_progress(
-                job_id,
-                {"progress": 0, "message": "Starting…", "done": False, "error": None, "eta_seconds": estimated_sec},
-            )
+            _set_transcription_progress(job_id, 0, "Starting…")
             _run_transcription_only(job_id, upload_path, out_path, use_voice_isolation, on_progress)
         except GoogleAPIError as e:
             logger.exception("transcribe-gcs GCS error")
@@ -2042,7 +2276,7 @@ async def transcribe_only_gcs(
                 {"progress": 0, "message": str(e), "done": True, "error": f"Failed to download from GCS: {e}", "eta_seconds": None},
             )
 
-    set_job_progress(job_id, {"progress": 0, "message": "Queued…", "done": False, "error": None, "eta_seconds": None})
+    set_job_progress(job_id, {"progress": 0, "message": "Queued…", "done": False, "error": None, "eta_seconds": None, "cancellable": True})
     asyncio.create_task(asyncio.to_thread(worker))
     return {"job_id": job_id, "status_url": f"/api/status/{job_id}"}
 
@@ -2070,12 +2304,10 @@ async def transcribe_text_only_gcs(
     use_voice_isolation = str(isolate_voice).lower() in ("1", "true", "yes", "on")
 
     def worker() -> None:
-        estimated_sec = 180
         try:
-            set_job_progress(
-                job_id,
-                {"progress": 0, "message": "Downloading from storage…", "done": False, "error": None, "eta_seconds": None},
-            )
+            if _job_is_cancelled(job_id):
+                return
+            _set_transcription_progress(job_id, 0, "Downloading from storage…")
             bucket = _get_gcs_bucket()
             blob = bucket.blob(object_name)
             if not blob.exists():
@@ -2090,33 +2322,15 @@ async def transcribe_text_only_gcs(
                     },
                 )
                 return
-            try:
-                if blob.size:
-                    size_mb = float(blob.size) / (1024 * 1024)
-                    if suffix == ".mp4":
-                        size_mb = min(size_mb / 10, size_mb)
-                    estimated_sec = max(60, min(int(size_mb * 50), 900))
-            except Exception:
-                pass
-
             blob.download_to_filename(str(upload_path))
+            if _job_is_cancelled(job_id):
+                upload_path.unlink(missing_ok=True)
+                return
 
             def on_progress(percent: int, message: str, eta_seconds: int | None = None):
-                eta = eta_seconds
-                if eta is None and percent < 100 and estimated_sec:
-                    eta = max(0, int(estimated_sec * (1 - percent / 100)))
-                set_job_progress(job_id, {
-                    "progress": percent,
-                    "message": message,
-                    "done": False,
-                    "error": None,
-                    "eta_seconds": eta if percent < 100 else None,
-                })
+                _set_transcription_progress(job_id, percent, message)
 
-            set_job_progress(
-                job_id,
-                {"progress": 0, "message": "Starting…", "done": False, "error": None, "eta_seconds": estimated_sec},
-            )
+            _set_transcription_progress(job_id, 0, "Starting…")
             _run_transcription_text_only(job_id, upload_path, out_path, use_voice_isolation, on_progress)
         except GoogleAPIError as e:
             logger.exception("transcribe-text-gcs GCS error")
@@ -2672,10 +2886,7 @@ async def live_translate_chunk(
     """
     Near-real-time live translation for short microphone chunks.
 
-    Preferred (offline / no API cost):
-      faster-whisper → Ollama Qwen (or NLLB)
-    Cloud fallbacks:
-      HF / OpenAI / ElevenLabs ASR → DeepL / OpenAI MT
+    ASR uses ElevenLabs Scribe v2. Translation uses local or cloud providers.
     """
     target = (target_lang or "").strip().lower()
     source = (source_lang or "auto").strip().lower()
@@ -2685,21 +2896,19 @@ async def live_translate_chunk(
         raise HTTPException(400, f"Unsupported source language: {source}")
 
     use_local = bool(config.LOCAL_INFERENCE)
-    has_local_asr = use_local and local_asr_available()
     has_local_mt = use_local and local_translate_available(
         config.OLLAMA_BASE_URL,
         api_token=config.OLLAMA_API_TOKEN,
     )
-    has_hf = bool((config.HUGGINGFACE_API_TOKEN or "").strip())
     has_openai = bool((config.OPENAI_API_KEY or "").strip())
     has_eleven = bool((config.ELEVENLABS_API_KEY or "").strip())
     has_cloud_mt = bool(config.DEEPL_API_KEY or config.OPENAI_API_KEY)
 
-    if not (has_local_asr or has_hf or has_openai or has_eleven):
+    if not has_eleven:
         raise HTTPException(
             503,
-            "Traduction live : installez faster-whisper (LOCAL_INFERENCE) "
-            "ou configurez HUGGINGFACE_API_TOKEN / OPENAI_API_KEY / ELEVENLABS_API_KEY.",
+            "La transcription live nécessite ELEVENLABS_API_KEY (ElevenLabs Scribe v2). "
+            "Aucun modèle Whisper n’est utilisé en remplacement.",
         )
     if not (has_local_mt or has_cloud_mt):
         raise HTTPException(
@@ -2727,74 +2936,24 @@ async def live_translate_chunk(
                 "mt_provider": None,
             }
 
-        church_prompt = (
-            "Sermon, prière, Bible, Jésus-Christ, Église, Amen. "
-            "Transcription fidèle du français parlé en culte."
-        )
-        lang_hint = None if source in ("", "auto") else source
-
         def _run():
             text = ""
             asr_provider = None
             mt_provider = None
             errors: list[str] = []
-            local_asr_succeeded = False
-
-            # 1) Local faster-whisper (primary). Empty result = silence, NOT a failure.
-            if has_local_asr:
-                try:
-                    text = local_transcribe_file(
-                        upload_path,
-                        model_size=config.LOCAL_WHISPER_MODEL,
-                        device=config.LOCAL_WHISPER_DEVICE,
-                        compute_type=config.LOCAL_WHISPER_COMPUTE,
-                        language=lang_hint or "fr",
-                        with_timestamps=False,
-                        vad_filter=False,
-                    )
-                    asr_provider = "local_whisper"
-                    local_asr_succeeded = True
-                except Exception as local_err:
-                    errors.append(f"local Whisper: {local_err}")
-                    logger.warning("Local Whisper failed: %s", local_err)
-
-            # 2) Cloud ASR only if local is unavailable or threw
-            if not local_asr_succeeded and not (text or "").strip() and has_hf:
-                try:
-                    text = hf_transcribe_file(
-                        upload_path,
-                        config.HUGGINGFACE_API_TOKEN,
-                        model=config.HUGGINGFACE_ASR_MODEL,
-                        language=lang_hint,
-                    )
-                    asr_provider = "huggingface"
-                except Exception as hf_err:
-                    errors.append(f"Hugging Face: {hf_err}")
-                    logger.warning("HF live ASR failed: %s", hf_err)
-
-            if not local_asr_succeeded and not (text or "").strip() and has_openai:
-                try:
-                    text = transcribe_audio_chunk(
-                        upload_path,
-                        config.OPENAI_API_KEY,
-                        language=lang_hint,
-                        prompt=church_prompt,
-                    )
-                    asr_provider = "openai"
-                except Exception as oai_err:
-                    errors.append(f"OpenAI: {oai_err}")
-                    logger.warning("OpenAI live ASR failed: %s", oai_err)
-
-            if not local_asr_succeeded and not (text or "").strip() and has_eleven:
-                try:
-                    segs = _elevenlabs_transcribe_file(upload_path, config.ELEVENLABS_API_KEY)
-                    text = " ".join(
-                        (s.get("text") or "").strip() for s in segs if (s.get("text") or "").strip()
-                    )
-                    asr_provider = "elevenlabs"
-                except Exception as el_err:
-                    errors.append(f"ElevenLabs: {el_err}")
-                    logger.warning("ElevenLabs live ASR failed: %s", el_err)
+            try:
+                segs = _elevenlabs_transcribe_file(
+                    upload_path,
+                    config.ELEVENLABS_API_KEY,
+                    model_id="scribe_v2",
+                )
+                text = " ".join(
+                    (s.get("text") or "").strip() for s in segs if (s.get("text") or "").strip()
+                )
+                asr_provider = "elevenlabs"
+            except Exception as el_err:
+                logger.warning("ElevenLabs live ASR failed: %s", el_err)
+                raise RuntimeError(f"ElevenLabs Scribe v2 transcription failed: {el_err}") from el_err
 
             text = (text or "").strip()
             if not text:
@@ -3265,6 +3424,23 @@ async def get_public_cinema_vtt(
     )
 
 
+@app.get("/api/public/cinema/{tenant_id}/{token}/audio/{video_id}/{lang}")
+@_api_limit("120/minute")
+async def stream_public_cinema_audio_dub(
+    tenant_id: str,
+    token: str,
+    video_id: str,
+    lang: str,
+):
+    with _public_cinema_scope(tenant_id, token):
+        audio_id, audio = _cinema_audio_dub_entry(video_id, lang)
+        return _stream_library_audio(
+            audio_id,
+            audio,
+            {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
+
 @app.get("/api/public/cinema/{tenant_id}/{token}/cover/{video_id}")
 @_api_limit("120/minute")
 async def get_public_cinema_cover(
@@ -3322,27 +3498,20 @@ async def stream_cinema_video(video_id: str):
 @app.get("/api/cinema/audio/{file_id}")
 async def stream_cinema_audio(file_id: str):
     """Stream a published Cinema audio file (MP3/WAV)."""
-    if not _cinema_item_is_public(file_id, ("audio",)):
+    audio = library.get_file_entry(file_id) or {}
+    if not audio.get("cinema_public") or audio.get("type") != "audio":
         raise HTTPException(404, "Audio not found")
-    if library.is_gcs_active():
-        url = _signed_gcs_get_url(library.file_storage_blob_name(file_id), expires_seconds=1800)
-        return RedirectResponse(url=url, status_code=307)
-    result = library.get_file_path(file_id)
-    if not result:
-        raise HTTPException(404, "Audio not found")
-    file_path, filename = result
-    suffix = Path(filename).suffix.lower()
-    media_type = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4"}.get(suffix, "application/octet-stream")
-    return FileResponse(
-        path=file_path,
-        media_type=media_type,
-        filename=filename,
-        headers={"Content-Disposition": f'inline; filename="{filename}"'},
-    )
+    return _stream_library_audio(file_id, audio)
+
+
+@app.get("/api/cinema/dub/{video_id}/{lang}")
+async def stream_cinema_audio_dub(video_id: str, lang: str):
+    audio_id, audio = _cinema_audio_dub_entry(video_id, lang)
+    return _stream_library_audio(audio_id, audio)
 
 
 @app.get("/api/cinema/vtt/{vtt_id}")
-async def stream_cinema_vtt(vtt_id: str):
+async def stream_cinema_vtt(vtt_id: str, line: int = 0):
     """Serve a VTT linked to a published Cinema video."""
     if not _cinema_vtt_allowed(vtt_id):
         raise HTTPException(404, "Subtitles not found")
@@ -3352,7 +3521,24 @@ async def stream_cinema_vtt(vtt_id: str):
     data, filename = result
     if not filename.lower().endswith(".vtt"):
         raise HTTPException(400, "Not a VTT file")
-    return PlainTextResponse(data.decode("utf-8", errors="replace"), media_type="text/vtt")
+    contents = data.decode("utf-8", errors="replace")
+    if line:
+        line = max(-4, min(-1, line))
+        timing = re.compile(
+            r"^(\s*(?:\d{2,}:)?\d{2}:\d{2}[,.]\d{3}\s+-->\s+"
+            r"(?:\d{2,}:)?\d{2}:\d{2}[,.]\d{3})(?:\s+(.*))?$"
+        )
+        positioned_rows = []
+        for row in contents.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            timing_match = timing.match(row)
+            if not timing_match:
+                positioned_rows.append(row)
+                continue
+            settings = re.sub(r"(?<!\S)line:\S+", "", timing_match.group(2) or "").strip()
+            suffix = f" {settings}" if settings else ""
+            positioned_rows.append(f"{timing_match.group(1)}{suffix} line:{line}")
+        contents = "\n".join(positioned_rows)
+    return PlainTextResponse(contents, media_type="text/vtt")
 
 
 @app.post("/api/library/file/{file_id}/link-vtt")
@@ -3361,40 +3547,26 @@ async def link_vtt_to_video(file_id: str, vtt_id: str = Form(...), language: str
     Link a VTT file to a video file for Cinema playback.
     This creates a logical association between video and subtitles.
     """
-    # Verify both files exist
-    video_result = library.get_file(file_id)
-    vtt_result = library.get_file(vtt_id)
-
-    if not video_result:
+    video = library.get_file_entry(file_id)
+    subtitle = library.get_file_entry(vtt_id)
+    if not video:
         raise HTTPException(404, "Video file not found")
-    if not vtt_result:
+    if not subtitle:
         raise HTTPException(404, "VTT file not found")
-
-    video_data, video_name = video_result
-    video_suffix = Path(video_name).suffix.lower()
-    video_mime = {
-        ".mp4": "video/mp4",
-        ".webm": "video/webm",
-        ".mkv": "video/x-matroska",
-    }.get(video_suffix, "video/mp4")
-    vtt_data, vtt_name = vtt_result
-
-    # Verify video is actually a video file
-    if not video_name.lower().endswith((".mp4", ".webm", ".mkv")):
-        raise HTTPException(400, "File must be a video (MP4, WebM, or MKV)")
-
-    # Verify VTT is actually a VTT file
-    if not vtt_name.lower().endswith(".vtt"):
+    if video.get("type") != "video":
+        raise HTTPException(400, "File must be a video")
+    if subtitle.get("type") != "vtt":
         raise HTTPException(400, "Linked file must be a VTT subtitle file")
-
-    # For now, we don't store the linkage in the database
-    # The frontend will discover linkages by filename patterns
-    # In a real implementation, you'd store this in a database
+    language_code = (language or "").strip().lower()
+    if not re.fullmatch(r"[a-z]{2,3}", language_code):
+        raise HTTPException(400, "Language must be a two- or three-letter code")
+    if not library.attach_generated_subtitle(file_id, vtt_id, [language_code]):
+        raise HTTPException(400, "Could not link the subtitle to this video")
 
     return {
         "success": True,
-        "video": {"id": file_id, "name": video_name},
-        "subtitles": {"id": vtt_id, "name": vtt_name, "language": language}
+        "video": {"id": file_id, "name": video.get("name", "")},
+        "subtitles": {"id": vtt_id, "name": subtitle.get("name", ""), "language": language_code}
     }
 
 
@@ -3411,68 +3583,116 @@ async def watch_video_with_subtitles(request: Request, video_id: str, lang: str 
     video_name = entry.get("name") or "video"
 
     subs = entry.get("cinema_subtitles") or {}
+    audio_dubs = entry.get("cinema_audio_dubs") or {}
     token = (request.query_params.get("token") or "").strip()
-    token_q = "&token=" + quote(token, safe="") if token else ""
+    requested_audio = (request.query_params.get("aud") or "original").strip().lower()
+    audio_lang = requested_audio if requested_audio in audio_dubs else "original"
 
-    vtt_id = None
-    eff_lang = lang
-    if lang == "none":
-        vtt_id = None
-    elif subs:
-        vtt_id = subs.get(lang)
-        if vtt_id is None:
-            eff_lang = next(iter(subs.keys()))
-            vtt_id = subs.get(eff_lang)
-
-    if library.is_gcs_active():
-        video_src = _signed_gcs_get_url(library.file_storage_blob_name(video_id), expires_seconds=1800)
-    else:
-        video_src = f"/api/cinema/video/{video_id}"
-        if token:
-            video_src += "?token=" + quote(token, safe="")
+    requested_languages = [
+        (request.query_params.get(key) or "").strip().lower()
+        for key in ("lang", "lang2", "lang3", "lang4")
+    ]
+    no_subtitles = requested_languages[0] == "none"
+    selected_subtitles: list[tuple[str, str]] = []
+    if not no_subtitles:
+        selected_subtitles = [
+            (code, subs[code])
+            for code in dict.fromkeys(requested_languages)
+            if code in subs
+        ]
+        if not selected_subtitles and subs:
+            fallback_language = lang if lang in subs else next(iter(subs))
+            selected_subtitles = [(fallback_language, subs[fallback_language])]
 
     video_mime = {
         ".mp4": "video/mp4",
         ".webm": "video/webm",
         ".mkv": "video/x-matroska",
     }.get(Path(video_name).suffix.lower(), "video/mp4")
+    if library.is_gcs_active():
+        video_src = _signed_gcs_get_url(
+            library.file_storage_blob_name(video_id),
+            expires_seconds=1800,
+            response_type=video_mime,
+        )
+    else:
+        video_src = f"/api/cinema/video/{video_id}"
+        if token:
+            video_src += "?token=" + quote(token, safe="")
 
-    vtt_url = ""
-    if vtt_id and token and lang != "none":
-        vtt_url = f"/api/cinema/vtt/{vtt_id}?token=" + quote(token, safe="")
+    vtt_urls = [
+        (
+            code,
+            f"/api/cinema/vtt/{vtt_id}?token={quote(token, safe='')}&line={index - len(selected_subtitles)}",
+        )
+        for index, (code, vtt_id) in enumerate(selected_subtitles)
+    ] if token else []
+    audio_url = ""
+    if audio_lang != "original":
+        audio_url = f"/api/cinema/dub/{video_id}/{quote(audio_lang, safe='')}"
+        if token:
+            audio_url += "?token=" + quote(token, safe="")
 
     title_display = html.escape((entry.get("cinema_title") or "").strip() or video_name)
 
+    selected_languages = {code for code, _vtt_id in selected_subtitles}
     if subs:
-        opt_none_sel = " selected" if (lang == "none" or not vtt_id) else ""
-        parts = [f'<option value="none"{opt_none_sel}>None</option>']
-        for code in subs.keys():
-            sel = " selected" if (code == eff_lang and lang != "none" and vtt_id) else ""
+        subtitle_options = [
+            "<fieldset class='subtitle-picker'><legend>Sous-titres (jusqu’à 4 langues)</legend>"
+        ]
+        for code in subs:
+            checked = " checked" if code in selected_languages else ""
+            disabled = (
+                " disabled"
+                if code not in selected_languages and len(selected_languages) >= 4
+                else ""
+            )
             label = html.escape(config.TARGET_LANGUAGES.get(code, code.upper()))
-            parts.append(f'<option value="{html.escape(code)}"{sel}>{label}</option>')
-        options_html = "".join(parts)
-    else:
-        options_html = '<option value="none" selected>No subtitles linked</option>'
-
-    track_html = ""
-    if vtt_url and eff_lang and lang != "none":
-        lbl = html.escape(config.TARGET_LANGUAGES.get(eff_lang, eff_lang.upper()))
-        track_html = (
-            f"<track src='{vtt_url}' kind='captions' srclang='{html.escape(eff_lang)}' "
-            f"label='{lbl}' default>"
+            escaped_code = html.escape(code, quote=True)
+            subtitle_options.append(
+                f"<label class='subtitle-option'><input class='subtitle-language' "
+                f"type='checkbox' value='{escaped_code}' onchange='updateSubtitleChoices(event)'"
+                f"{checked}{disabled}> {label}</label>"
+            )
+        subtitle_options.append(
+            "<span class='subtitle-hint'>Décochez toutes les cases pour masquer les sous-titres.</span></fieldset>"
         )
+        subtitle_options_html = "".join(subtitle_options)
+    else:
+        subtitle_options_html = "<p>Aucun sous-titre n’est associé à cette vidéo.</p>"
+
+    if audio_dubs:
+        audio_options = ['<option value="original">Audio original</option>']
+        for code in audio_dubs:
+            selected_attr = " selected" if code == audio_lang else ""
+            label = html.escape(config.TARGET_LANGUAGES.get(code, code.upper()))
+            audio_options.append(
+                f'<option value="{html.escape(code)}"{selected_attr}>{label}</option>'
+            )
+        audio_options_html = "".join(audio_options)
+    else:
+        audio_options_html = ""
+
+    track_html = "".join(
+        f"<track src='{url}' kind='captions' srclang='{html.escape(code)}' "
+        f"label='{html.escape(config.TARGET_LANGUAGES.get(code, code.upper()))}' "
+        f"{'default' if index == 0 else ''}>"
+        for index, (code, url) in enumerate(vtt_urls)
+    )
 
     html_content = f"""
     <!DOCTYPE html>
-    <html lang="en">
+    <html lang="fr">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Cinema - {title_display}</title>
+        <title>Cinéma — {title_display}</title>
         <style>
             body {{
                 margin: 0;
                 padding: 20px;
+                min-height: 100vh;
+                box-sizing: border-box;
                 background: #000;
                 color: #fff;
                 font-family: Arial, sans-serif;
@@ -3480,7 +3700,44 @@ async def watch_video_with_subtitles(request: Request, video_id: str, lang: str 
                 flex-direction: column;
                 align-items: center;
             }}
+            .cinema-watch-ripple {{
+                position: fixed;
+                z-index: 0;
+                right: 12%;
+                bottom: 12%;
+                width: min(42vw, 340px);
+                height: min(42vw, 340px);
+                pointer-events: none;
+                opacity: 0.8;
+            }}
+            .cinema-watch-ripple span {{
+                position: absolute;
+                inset: 0;
+                border: 1px solid rgba(122, 212, 173, 0.22);
+                border-radius: 50%;
+                animation: cinema-watch-ripple 6.5s ease-out infinite;
+            }}
+            .cinema-watch-ripple span:nth-child(2) {{
+                inset: 12%;
+                animation-delay: 1.4s;
+            }}
+            .cinema-watch-ripple span:nth-child(3) {{
+                inset: 24%;
+                animation-delay: 2.8s;
+            }}
+            @keyframes cinema-watch-ripple {{
+                0% {{
+                    transform: scale(0.82);
+                    opacity: 0.55;
+                }}
+                100% {{
+                    transform: scale(1.18);
+                    opacity: 0;
+                }}
+            }}
             .container {{
+                position: relative;
+                z-index: 1;
                 max-width: 1200px;
                 width: 100%;
             }}
@@ -3507,6 +3764,31 @@ async def watch_video_with_subtitles(request: Request, video_id: str, lang: str 
                 align-items: center;
                 gap: 10px;
             }}
+            .subtitle-picker {{
+                display: grid;
+                gap: 8px;
+                min-width: 220px;
+                margin: 0;
+                padding: 10px 14px;
+                border: 1px solid #666;
+                border-radius: 6px;
+            }}
+            .subtitle-picker legend {{
+                padding: 0 4px;
+                font-weight: 600;
+            }}
+            .subtitle-option {{
+                display: flex;
+                align-items: center;
+                gap: 8px;
+            }}
+            .subtitle-option input {{
+                accent-color: #57ba89;
+            }}
+            .subtitle-hint {{
+                color: #bbb;
+                font-size: 0.85rem;
+            }}
             select {{
                 padding: 8px 12px;
                 background: #333;
@@ -3526,30 +3808,92 @@ async def watch_video_with_subtitles(request: Request, video_id: str, lang: str 
             .back-btn:hover {{
                 background: #777;
             }}
+            @media (prefers-reduced-motion: reduce) {{
+                .cinema-watch-ripple span {{
+                    animation: none;
+                    opacity: 0.2;
+                }}
+            }}
         </style>
     </head>
     <body>
+        <div class="cinema-watch-ripple" aria-hidden="true">
+            <span></span>
+            <span></span>
+            <span></span>
+        </div>
         <div class="container">
             <h1>{title_display}</h1>
-            <video id="videoPlayer" controls>
+            <video id="videoPlayer" controls{" muted" if audio_url else ""}>
                 <source src="{video_src}" type="{video_mime}">
                 {track_html}
-                Your browser does not support the video tag.
+                Votre navigateur ne prend pas en charge la lecture vidéo.
             </video>
+            {f'<audio id="dubAudio" src="{audio_url}" preload="auto"></audio>' if audio_url else ''}
             <div class="controls">
-                <div class="lang-selector">
-                    <label>Subtitles:</label>
-                    <select id="langSelect" onchange="changeLanguage()">
-                        {options_html}
-                    </select>
-                </div>
-                <a href="/cinema" class="back-btn">← Back to Cinema</a>
+                <div>{subtitle_options_html}</div>
+                {f'<button class="back-btn" type="button" onclick="changeLanguage()">Appliquer la sélection</button>' if subs else ''}
+                {f'<div class="lang-selector"><label>Langue audio :</label><select id="audioSelect" onchange="changeAudio()">{audio_options_html}</select></div>' if audio_dubs else ''}
+                <a href="/cinema" class="back-btn">← Retour au service de streaming</a>
             </div>
         </div>
         <script>
+            function watchQuery() {{
+                const selected = Array.from(document.querySelectorAll('.subtitle-language:checked'))
+                    .map((input) => input.value).slice(0, 4);
+                const query = new URLSearchParams();
+                if (selected.length) {{
+                    selected.forEach((code, index) => query.set(index === 0 ? 'lang' : `lang${{index + 1}}`, code));
+                }} else {{
+                    query.set('lang', 'none');
+                }}
+                const audio = document.getElementById('audioSelect');
+                query.set('aud', audio ? audio.value : 'original');
+                const token = new URLSearchParams(window.location.search).get('token');
+                if (token) query.set('token', token);
+                return query;
+            }}
+            function updateSubtitleChoices(event) {{
+                if (event.target.matches('.subtitle-language')) {{
+                    const checked = document.querySelectorAll('.subtitle-language:checked');
+                    document.querySelectorAll('.subtitle-language:not(:checked)').forEach((input) => {{
+                        input.disabled = checked.length >= 4;
+                    }});
+                }}
+            }}
             function changeLanguage() {{
-                const lang = document.getElementById('langSelect').value;
-                window.location.href = `/api/cinema/watch/{video_id}?lang=${{lang}}{token_q}`;
+                window.location.href = `/api/cinema/watch/{video_id}?${{watchQuery()}}`;
+            }}
+            function changeAudio() {{
+                window.location.href = `/api/cinema/watch/{video_id}?${{watchQuery()}}`;
+            }}
+            const videoPlayer = document.getElementById('videoPlayer');
+            const dubAudio = document.getElementById('dubAudio');
+            document.querySelectorAll('track').forEach((trackElement) => {{
+                const showTrack = () => {{
+                    if (trackElement.track) trackElement.track.mode = 'showing';
+                }};
+                trackElement.addEventListener('load', showTrack);
+                showTrack();
+            }});
+            if (dubAudio) {{
+                const syncPosition = () => {{
+                    if (dubAudio.readyState >= HTMLMediaElement.HAVE_METADATA) {{
+                        dubAudio.currentTime = videoPlayer.currentTime;
+                    }}
+                    dubAudio.playbackRate = videoPlayer.playbackRate;
+                    dubAudio.volume = videoPlayer.volume;
+                }};
+                videoPlayer.addEventListener('play', () => {{
+                    syncPosition();
+                    dubAudio.play().catch(() => {{}});
+                }});
+                videoPlayer.addEventListener('pause', () => dubAudio.pause());
+                videoPlayer.addEventListener('seeking', syncPosition);
+                videoPlayer.addEventListener('ratechange', () => dubAudio.playbackRate = videoPlayer.playbackRate);
+                videoPlayer.addEventListener('volumechange', () => dubAudio.volume = videoPlayer.volume);
+                videoPlayer.addEventListener('ended', () => dubAudio.pause());
+                dubAudio.addEventListener('loadedmetadata', syncPosition);
             }}
         </script>
     </body>
@@ -4121,6 +4465,12 @@ async def get_library_file_cinema_meta(request: Request, file_id: str):
         raise HTTPException(404, "File not found")
     ftype = entry.get("type")
     default_cover = "frame" if ftype == "video" else "upload"
+    cover_path = _cinema_cover_jpg_path(file_id)
+    has_cover = (
+        bool(entry.get("cinema_has_cover"))
+        or cover_path.exists()
+        or library.cinema_cover_exists_on_gcs(file_id)
+    )
     return {
         "file_type": ftype,
         "cinema_public": bool(entry.get("cinema_public", False)),
@@ -4129,6 +4479,8 @@ async def get_library_file_cinema_meta(request: Request, file_id: str):
         "cinema_cover_type": entry.get("cinema_cover_type") or default_cover,
         "cinema_cover_second": float(entry.get("cinema_cover_second") or 0),
         "cinema_subtitles": entry.get("cinema_subtitles") or {},
+        "cinema_audio_dubs": entry.get("cinema_audio_dubs") or {},
+        "cinema_has_cover": has_cover,
     }
 
 
@@ -4137,6 +4489,13 @@ async def list_library_vtt_for_cinema(request: Request):
     """All VTT files for Cinema publish dropdowns."""
     _require_cinema_publisher(request)
     return {"items": library.list_all_vtt_files()}
+
+
+@app.get("/api/library/audio-list")
+async def list_library_audio_for_cinema(request: Request):
+    """All audio files available for Cinema dubbing tracks."""
+    _require_cinema_publisher(request)
+    return {"items": library.list_all_audio_files()}
 
 
 @app.get("/api/cinema/cover/{video_id}")
@@ -4171,6 +4530,7 @@ async def set_library_file_cinema(
     cover_type: str = Form("frame"),
     cover_second: str = Form("0"),
     subtitles_json: str = Form("{}"),
+    audio_dubs_json: str = Form("{}"),
     cover_file: UploadFile | None = File(None),
 ):
     """
@@ -4186,14 +4546,26 @@ async def set_library_file_cinema(
     media_name = entry.get("name") or "Video"
 
     is_public = str(public).lower() in ("1", "true", "yes", "on")
+    if not is_public:
+        if not library.set_cinema_public(file_id, False):
+            raise HTTPException(404, "Could not remove the file from the public link.")
+        return {"success": True, "cinema_public": False}
+
     try:
         subs = json.loads(subtitles_json or "{}")
         if not isinstance(subs, dict):
             raise ValueError("subtitles must be object")
     except Exception as e:
         raise HTTPException(400, f"Invalid subtitles_json: {e}")
+    try:
+        audio_dubs = json.loads(audio_dubs_json or "{}")
+        if not isinstance(audio_dubs, dict):
+            raise ValueError("audio dubs must be an object")
+    except Exception as e:
+        raise HTTPException(400, f"Invalid audio_dubs_json: {e}")
 
     cleaned: dict[str, str] = {}
+    cleaned_audio_dubs: dict[str, str] = {}
     if ftype == "video":
         for lang, vtt_id in subs.items():
             if not lang or not vtt_id:
@@ -4202,6 +4574,18 @@ async def set_library_file_cinema(
             if not vtt_entry or vtt_entry.get("type") != "vtt":
                 raise HTTPException(400, f"Invalid VTT for language {lang}")
             cleaned[str(lang).lower().strip()] = str(vtt_id)
+        for lang, audio_id in audio_dubs.items():
+            if not lang or not audio_id:
+                continue
+            language = str(lang).lower().strip()
+            if not re.fullmatch(r"[a-z]{2,3}", language):
+                raise HTTPException(400, "Invalid dubbing language code.")
+            audio_entry = library.get_file_entry(str(audio_id))
+            if not audio_entry or audio_entry.get("type") != "audio":
+                raise HTTPException(400, f"Invalid audio dub for language {language}.")
+            cleaned_audio_dubs[language] = str(audio_id)
+    elif audio_dubs:
+        raise HTTPException(400, "Dub audio can only be linked to videos.")
 
     try:
         sec = float(cover_second or 0)
@@ -4276,6 +4660,7 @@ async def set_library_file_cinema(
         cover_type=ct,
         cover_second=sec,
         subtitles=cleaned,
+        audio_dubs=cleaned_audio_dubs,
         has_cinema_cover=has_cov,
     ):
         raise HTTPException(404, "Could not save")
@@ -4347,12 +4732,18 @@ async def upload_to_library(
     folder: str = Form(""),
     filename: str = Form(""),
     video_preset: str = Form(""),
+    linked_video_id: str = Form(""),
+    language_codes: str = Form(""),
 ):
     """Upload a file to the library."""
+    if not isinstance(linked_video_id, str):
+        linked_video_id = ""
+    if not isinstance(language_codes, str):
+        language_codes = ""
     original_name = file.filename or "file"
     suffix = Path(original_name).suffix.lower()
-    if suffix not in (".vtt", ".txt", ".mp3", ".mp4", ".wav", ".m4a"):
-        raise HTTPException(400, "Only VTT, TXT, MP3, MPEG, MP4, WAV, or M4A files allowed.")
+    if suffix not in (".vtt", ".txt", ".mp3", ".mp4", ".wav", ".m4a", ".webm", ".ogg"):
+        raise HTTPException(400, "Only VTT, TXT, MP3, MPEG, MP4, WAV, M4A, WEBM, or OGG files allowed.")
 
     desired_name = (filename or "").strip()
     if desired_name:
@@ -4364,6 +4755,23 @@ async def upload_to_library(
             raise HTTPException(400, f"Filename extension must be {suffix}.")
     else:
         desired_name = original_name
+
+    languages = [
+        language.strip().lower()
+        for language in (language_codes or "").split(",")
+        if language.strip()
+    ]
+    if linked_video_id:
+        if suffix != ".vtt":
+            raise HTTPException(400, "Only VTT subtitles can be linked to a video.")
+        if not languages or any(not re.fullmatch(r"[a-z]{2,3}", code) for code in languages):
+            raise HTTPException(400, "Provide valid language codes for the linked subtitles.")
+        video_entry = library.get_file_entry(linked_video_id)
+        if not video_entry or video_entry.get("type") != "video":
+            raise HTTPException(400, "Could not link the subtitle to this video.")
+    subtitle_match_name = desired_name
+    if suffix == ".vtt":
+        desired_name = library.preserve_linked_subtitle_filename(desired_name, folder)
 
     preset = (video_preset or "").strip().lower()
     if preset and preset not in ("veryfast", "ultrafast"):
@@ -4401,12 +4809,35 @@ async def upload_to_library(
             except Exception:
                 pass
 
-    return await asyncio.to_thread(
+    upload_file_type = None
+    if suffix == ".webm":
+        content_type = (file.content_type or "").lower()
+        if content_type.startswith("audio/"):
+            upload_file_type = "audio"
+        elif content_type.startswith("video/"):
+            upload_file_type = "video"
+    upload_options = {"file_type": upload_file_type} if upload_file_type else {}
+    result = await asyncio.to_thread(
         library.upload_file_from_file,
         file.file,
         desired_name,
         folder,
+        **upload_options,
     )
+    if linked_video_id:
+        if not library.attach_generated_subtitle(linked_video_id, result["id"], languages):
+            raise HTTPException(400, "Could not link the subtitle to this video.")
+        result["subtitle_linked"] = True
+        result["linked_video_id"] = linked_video_id
+    elif suffix == ".vtt":
+        result["subtitle_linked"] = library.link_subtitle_by_filename(
+            result["id"],
+            match_name=subtitle_match_name,
+        )
+        if result["subtitle_linked"]:
+            linked_entry = library.get_file_entry(result["id"]) or {}
+            result["linked_video_id"] = linked_entry.get("linked_video_id")
+    return result
 
 
 def _run_library_video_compression(job_id: str, file_id: str) -> None:
@@ -4683,6 +5114,7 @@ async def import_to_library_from_gcs(
     object_name: str = Form(...),
     folder: str = Form(""),
     filename: str = Form(""),
+    content_type: str = Form(""),
 ):
     """Import a file from GCS into the library, preferring a server-side GCS copy."""
     _require_tenant_processing_object(request, object_name)
@@ -4694,8 +5126,8 @@ async def import_to_library_from_gcs(
 
         source_name = Path(object_name).name
         source_suffix = Path(source_name).suffix.lower()
-        if source_suffix not in (".vtt", ".txt", ".mp3", ".mp4", ".wav", ".m4a"):
-            raise HTTPException(400, "Only VTT, TXT, MP3, MPEG, MP4, WAV, or M4A files allowed.")
+        if source_suffix not in (".vtt", ".txt", ".mp3", ".mp4", ".wav", ".m4a", ".webm", ".ogg"):
+            raise HTTPException(400, "Only VTT, TXT, MP3, MPEG, MP4, WAV, M4A, WEBM, or OGG files allowed.")
 
         desired_name = (filename or "").strip()
         if desired_name:
@@ -4707,12 +5139,33 @@ async def import_to_library_from_gcs(
         else:
             desired_name = source_name
 
-        return await asyncio.to_thread(
+        subtitle_match_name = desired_name
+        if source_suffix == ".vtt":
+            desired_name = library.preserve_linked_subtitle_filename(desired_name, folder)
+        import_file_type = None
+        if source_suffix == ".webm":
+            normalized_content_type = content_type.lower()
+            if normalized_content_type.startswith("audio/"):
+                import_file_type = "audio"
+            elif normalized_content_type.startswith("video/"):
+                import_file_type = "video"
+        import_options = {"file_type": import_file_type} if import_file_type else {}
+        result = await asyncio.to_thread(
             library.import_gcs_object,
             object_name,
             desired_name,
             folder,
+            **import_options,
         )
+        if source_suffix == ".vtt":
+            result["subtitle_linked"] = library.link_subtitle_by_filename(
+                result["id"],
+                match_name=subtitle_match_name,
+            )
+            if result["subtitle_linked"]:
+                linked_entry = library.get_file_entry(result["id"]) or {}
+                result["linked_video_id"] = linked_entry.get("linked_video_id")
+        return result
     except HTTPException:
         raise
     except GoogleAPIError as e:
@@ -4724,26 +5177,61 @@ async def import_to_library_from_gcs(
 @app.get("/api/library/file/{file_id}")
 async def download_library_file(request: Request, file_id: str):
     """Download a file from the library."""
+    if library.is_gcs_active():
+        blob_info = library.get_file_blob_for_processing(file_id)
+        if blob_info:
+            blob, file_info = blob_info
+            filename = file_info.get("name", "")
+            suffix = Path(filename).suffix.lower()
+            media_type = {
+                ".vtt": "text/vtt",
+                ".txt": "text/plain",
+                ".mp3": "audio/mpeg",
+                ".mp4": "video/mp4",
+                ".webm": "audio/webm" if file_info.get("type") == "audio" else "video/webm",
+                ".wav": "audio/wav",
+                ".m4a": "audio/mp4",
+                ".ogg": "audio/ogg",
+            }.get(suffix, "application/octet-stream")
+            want_inline = (request.query_params.get("inline") == "1") or bool(
+                (request.query_params.get("token") or "").strip()
+            )
+            disposition = "inline" if want_inline else "attachment"
+            disposition += f"; filename*=UTF-8''{quote(filename)}"
+            return RedirectResponse(
+                url=_signed_gcs_get_url(
+                    blob.name,
+                    expires_seconds=1800,
+                    response_type=media_type,
+                    response_disposition=disposition,
+                ),
+                status_code=307,
+                headers={"Cache-Control": "private, no-store"},
+            )
+
     result = library.get_file_path(file_id)
     if not result:
         raise HTTPException(404, "File not found")
     
     file_path, filename = result
     suffix = Path(filename).suffix.lower()
+    media_info = (library.get_file_entry(file_id) or {}) if suffix == ".webm" else {}
     media_type = {
         ".vtt": "text/vtt",
         ".txt": "text/plain",
         ".mp3": "audio/mpeg",
         ".mp4": "video/mp4",
+        ".webm": "audio/webm" if media_info.get("type") == "audio" else "video/webm",
         ".wav": "audio/wav",
         ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
     }.get(suffix, "application/octet-stream")
 
     # Inline playback for <video>/<audio> when opened from the app (token or explicit inline=1).
     want_inline = (request.query_params.get("inline") == "1") or bool(
         (request.query_params.get("token") or "").strip()
     )
-    if want_inline and suffix in (".mp4", ".webm", ".mp3", ".wav", ".m4a"):
+    if want_inline and suffix in (".mp4", ".webm", ".mp3", ".wav", ".m4a", ".ogg"):
         disp = "inline"
     else:
         disp = "attachment"

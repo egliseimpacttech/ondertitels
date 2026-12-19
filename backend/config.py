@@ -64,12 +64,15 @@ LOCAL_NLLB_MODEL = (
 )
 LOCAL_TRANSLATE_PREFER = (os.getenv("LOCAL_TRANSLATE_PREFER", "") or "").strip().lower() or "ollama"
 
-# Chat Completions model for Lingala + DeepL fallbacks (lighter)
-OPENAI_TRANSLATION_MODEL = (os.getenv("OPENAI_TRANSLATION_MODEL", "") or "").strip() or "gpt-4o-mini"
-# Malagasy / Kikongo / Tshiluba: premium Chat Completions model (default gpt-5.1-chat-latest; costly). Legacy: OPENAI_TRANSLATION_MODEL_KIKONGO
+# Premium Chat Completions model for Lingala, Malagasy, Kikongo and Tshiluba.
+OPENAI_TRANSLATION_MODEL = (
+    (os.getenv("OPENAI_TRANSLATION_MODEL", "") or "").strip()
+    or "gpt-4.1"
+)
+# Legacy/shared variable for African languages. Legacy: OPENAI_TRANSLATION_MODEL_KIKONGO
 _mg_kg_ts = (
     (os.getenv("OPENAI_TRANSLATION_MODEL_MG_KG_TS", "") or os.getenv("OPENAI_TRANSLATION_MODEL_KIKONGO", "") or "").strip()
-    or "gpt-5.1-chat-latest"
+    or "gpt-4.1"
 )
 OPENAI_TRANSLATION_MODEL_MG_KG_TS = _mg_kg_ts
 OPENAI_TRANSLATION_MODEL_KIKONGO = _mg_kg_ts  # alias for older configs / health JSON

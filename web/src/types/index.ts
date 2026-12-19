@@ -4,7 +4,7 @@ export type AppView = 'home' | 'live' | 'cinema' | 'workspace' | 'library' | 'ad
 
 export type FileSource =
   | { kind: 'local'; file: File }
-  | { kind: 'library'; libraryId: string; name: string };
+  | { kind: 'library'; libraryId: string; name: string; folder?: string; linkedVideoId?: string };
 
 export interface LibraryFolder {
   id: string;
@@ -19,6 +19,10 @@ export interface LibraryFile {
   type: MediaType;
   size?: number;
   folder?: string;
+  cinema_public?: boolean;
+  linked_video_id?: string;
+  language?: string;
+  languages?: string[];
 }
 
 export interface LibraryListing {
@@ -33,7 +37,10 @@ export interface JobStatus {
   message?: string;
   error?: string;
   warning?: string;
+  cancelled?: boolean;
+  indeterminate?: boolean;
   eta_seconds?: number | null;
+  detected_language?: string;
 }
 
 export interface CinemaLang {
@@ -49,6 +56,7 @@ export interface CinemaItem {
   kind?: 'video' | 'ebook' | 'audio' | string;
   cover_url?: string;
   languages?: CinemaLang[];
+  audio_languages?: CinemaLang[];
   updated_at?: number;
 }
 
@@ -65,7 +73,10 @@ export interface CinemaMeta {
   cinema_title?: string;
   cinema_description?: string;
   cinema_cover_type?: string;
+  cinema_cover_second?: number;
+  cinema_has_cover?: boolean;
   cinema_subtitles?: Record<string, string>;
+  cinema_audio_dubs?: Record<string, string>;
   published?: boolean;
 }
 

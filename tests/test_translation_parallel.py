@@ -89,3 +89,39 @@ def test_openai_translation_uses_bounded_request_timeout(monkeypatch):
     assert result == ["translated"]
     assert client_options["timeout"] == translation.OPENAI_TRANSLATION_TIMEOUT_SECONDS
     assert client_options["max_retries"] == 1
+
+
+def test_african_languages_use_premium_translation_model(monkeypatch):
+    used_models = []
+
+    class FakeCompletions:
+        def create(self, *, model, messages):
+            used_models.append(model)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content="translated")
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+    monkeypatch.setattr(translation, "OpenAI", lambda **kwargs: fake_client)
+    monkeypatch.setattr(translation, "_translation_cache", {})
+    monkeypatch.setattr(
+        translation,
+        "OPENAI_TRANSLATION_MODEL_MG_KG_TS",
+        "gpt-4.1",
+    )
+
+    for target_lang in ("ln", "mg", "kg", "ts"):
+        translation._translate_openai(
+            ["hello"],
+            target_lang,
+            "",
+            "test-key",
+        )
+
+    assert used_models == ["gpt-4.1"] * 4

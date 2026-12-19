@@ -7,14 +7,16 @@ export function StudioPageShell({
   description,
   icon,
   children,
+  wide = false,
 }: {
   title: string;
   description: string;
   icon: ReactNode;
   children: ReactNode;
+  wide?: boolean;
 }) {
   return (
-    <div className="page">
+    <div className={`page${wide ? ' page--studio-wide' : ''}`}>
       <div className="studio-page-top">
         <Link to="/accueil" className="studio-back">
           <ArrowLeft size={16} /> Accueil

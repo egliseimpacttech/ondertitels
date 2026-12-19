@@ -2,7 +2,9 @@ import { apiBase, apiFetch, uploadMultipartWithProgress } from './api';
 import { createResumableSession, uploadResumableWithRetry } from './gcs';
 
 export type LibraryUploadResult = {
+  id?: string;
   name?: string;
+  linked_video_id?: string;
   storage_backend?: 'gcs' | 'local';
 };
 
@@ -12,7 +14,10 @@ const MAX_DIRECT_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 function parseUploadResult(value: Record<string, unknown>): LibraryUploadResult {
   return {
+    id: typeof value.id === 'string' ? value.id : undefined,
     name: typeof value.name === 'string' ? value.name : undefined,
+    linked_video_id:
+      typeof value.linked_video_id === 'string' ? value.linked_video_id : undefined,
     storage_backend:
       value.storage_backend === 'gcs' || value.storage_backend === 'local'
         ? value.storage_backend
@@ -25,6 +30,7 @@ async function uploadMultipart(
   folder: string,
   filename: string,
   onProgress: UploadProgress,
+  signal?: AbortSignal,
 ): Promise<LibraryUploadResult> {
   const formData = new FormData();
   formData.append('file', file, file.name);
@@ -43,6 +49,7 @@ async function uploadMultipart(
           : `Téléversement… ${progress}%`,
       );
     },
+    signal,
   );
   return parseUploadResult(result);
 }
@@ -52,15 +59,16 @@ export async function uploadLibraryFile(
   folder: string,
   filename: string,
   onProgress: UploadProgress,
+  signal?: AbortSignal,
 ): Promise<LibraryUploadResult> {
   if (file.size <= MAX_DIRECT_UPLOAD_BYTES) {
-    return uploadMultipart(file, folder, filename, onProgress);
+    return uploadMultipart(file, folder, filename, onProgress, signal);
   }
 
   try {
     onProgress(1, 'Préparation de l’envoi direct vers Google Cloud…');
     const contentType = file.type || 'application/octet-stream';
-    const initData = await createResumableSession(file.name, contentType);
+    const initData = await createResumableSession(file.name, contentType, signal);
     await uploadResumableWithRetry(
       initData.session_url,
       file,
@@ -77,6 +85,7 @@ export async function uploadLibraryFile(
             : 'Connexion rétablie. Reprise de l’envoi vers Google Cloud…',
         );
       },
+      signal,
     );
 
     onProgress(97, 'Enregistrement dans la bibliothèque Google Cloud…');
@@ -84,9 +93,11 @@ export async function uploadLibraryFile(
     importForm.append('object_name', initData.object_name);
     importForm.append('folder', folder);
     importForm.append('filename', filename || file.name);
+    importForm.append('content_type', contentType);
     const importRes = await apiFetch(`${apiBase}/api/library/import-gcs`, {
       method: 'POST',
       body: importForm,
+      signal,
     });
     const result = await importRes.json().catch(() => ({})) as Record<string, unknown>;
     if (!importRes.ok) {
@@ -96,11 +107,12 @@ export async function uploadLibraryFile(
     }
     return parseUploadResult(result);
   } catch (directError) {
+    if (signal?.aborted) throw directError;
     const directMessage =
       directError instanceof Error ? directError.message : 'Échec de l’envoi direct vers Google Cloud.';
     onProgress(1, 'Échec de l’envoi direct. Tentative de sauvegarde de secours via le serveur…');
     try {
-      return await uploadMultipart(file, folder, filename, onProgress);
+      return await uploadMultipart(file, folder, filename, onProgress, signal);
     } catch (fallbackError) {
       const fallbackMessage =
         fallbackError instanceof Error ? fallbackError.message : 'Échec de la sauvegarde de secours.';

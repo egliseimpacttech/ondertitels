@@ -480,12 +480,34 @@ def _ensure_storage_capacity(additional_bytes: int) -> None:
         raise StorageLimitExceeded(used_bytes, limit_bytes)
 
 
+def _library_file_type(filename: str, file_type: str | None = None) -> str:
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".webm" and file_type in ("audio", "video"):
+        return file_type
+    return {
+        ".vtt": "vtt",
+        ".txt": "text",
+        ".mp3": "audio",
+        ".mp4": "video",
+        ".webm": "video",
+        ".wav": "audio",
+        ".m4a": "audio",
+        ".ogg": "audio",
+    }.get(suffix, "other")
+
+
 def list_folder(folder_path: str = "", user_email: str = "") -> Dict[str, Any]:
     index = _load_index()
     folder_path = folder_path.strip("/")
     folders = []
     files = []
     user_email = (user_email or "").strip().lower()
+    subtitle_video_links: dict[str, tuple[str, list[str]]] = {}
+    for video_id, video_info in index.get("files", {}).items():
+        if video_info.get("type") != "video":
+            continue
+        for language, subtitle_id in (video_info.get("cinema_subtitles") or {}).items():
+            subtitle_video_links.setdefault(subtitle_id, (video_id, []))[1].append(language)
     
     for folder_id, folder_info in index.get("folders", {}).items():
         if folder_info.get("parent", "") == folder_path:
@@ -509,6 +531,14 @@ def list_folder(folder_path: str = "", user_email: str = "") -> Dict[str, Any]:
                 "size": file_info.get("size", 0),
                 "cinema_public": bool(file_info.get("cinema_public", False)),
                 "cinema_title": file_info.get("cinema_title") or "",
+                "linked_video_id": file_info.get("linked_video_id")
+                or subtitle_video_links.get(file_id, (None, []))[0],
+                "language": file_info.get("language")
+                or (subtitle_video_links.get(file_id, (None, []))[1][0]
+                    if subtitle_video_links.get(file_id, (None, []))[1]
+                    else None),
+                "languages": file_info.get("languages")
+                or subtitle_video_links.get(file_id, (None, []))[1],
             })
     return {"path": folder_path, "folders": sorted(folders, key=lambda x: x["name"].lower()), "files": sorted(files, key=lambda x: x["name"].lower())}
 
@@ -568,8 +598,7 @@ def upload_file(file_data: bytes, filename: str, folder_path: str = "", overwrit
                 return {"id": existing_id, "name": filename, "type": existing_info.get("type", "other"), "overwritten": True}
     _ensure_storage_capacity(len(file_data))
     file_id = str(uuid.uuid4())
-    suffix = Path(filename).suffix.lower()
-    file_type = {".vtt": "vtt", ".txt": "text", ".mp3": "audio", ".mp4": "video", ".wav": "audio", ".m4a": "audio"}.get(suffix, "other")
+    file_type = _library_file_type(filename)
     _write_file_bytes(file_id, file_data)
     index.setdefault("files", {})[file_id] = {"name": filename, "type": file_type, "folder": folder_path, "size": len(file_data)}
     _save_index(index)
@@ -590,15 +619,20 @@ def upload_file_from_path(source_path: Path, filename: str, folder_path: str = "
                 return {"id": existing_id, "name": filename, "type": existing_info.get("type", "other"), "overwritten": True}
     _ensure_storage_capacity(size)
     file_id = str(uuid.uuid4())
-    suffix = Path(filename).suffix.lower()
-    file_type = {".vtt": "vtt", ".txt": "text", ".mp3": "audio", ".mp4": "video", ".wav": "audio"}.get(suffix, "other")
+    file_type = _library_file_type(filename)
     _write_file_from_path(file_id, source_path)
     index.setdefault("files", {})[file_id] = {"name": filename, "type": file_type, "folder": folder_path, "size": size}
     _save_index(index)
     return {"id": file_id, "name": filename, "type": file_type, "overwritten": False}
 
 
-def upload_file_from_file(source_file: BinaryIO, filename: str, folder_path: str = "", overwrite: bool = True) -> Dict[str, Any]:
+def upload_file_from_file(
+    source_file: BinaryIO,
+    filename: str,
+    folder_path: str = "",
+    overwrite: bool = True,
+    file_type: str | None = None,
+) -> Dict[str, Any]:
     source_file.seek(0, 2)
     size = source_file.tell()
     source_file.seek(0)
@@ -623,17 +657,16 @@ def upload_file_from_file(source_file: BinaryIO, filename: str, folder_path: str
                 }
     _ensure_storage_capacity(size)
     file_id = str(uuid.uuid4())
-    suffix = Path(filename).suffix.lower()
-    file_type = {".vtt": "vtt", ".txt": "text", ".mp3": "audio", ".mp4": "video", ".wav": "audio", ".m4a": "audio"}.get(suffix, "other")
+    stored_type = _library_file_type(filename, file_type)
     stored_in_gcs = _write_file_from_file(file_id, source_file, size)
-    index.setdefault("files", {})[file_id] = {"name": filename, "type": file_type, "folder": folder_path, "size": size}
+    index.setdefault("files", {})[file_id] = {"name": filename, "type": stored_type, "folder": folder_path, "size": size}
     _save_index(index)
     if stored_in_gcs and not _use_gcs():
         _write_file_from_file(file_id, source_file, size)
     return {
         "id": file_id,
         "name": filename,
-        "type": file_type,
+        "type": stored_type,
         "overwritten": False,
         "storage_backend": "gcs" if stored_in_gcs and _use_gcs() else "local",
     }
@@ -644,6 +677,7 @@ def import_gcs_object(
     filename: str,
     folder_path: str = "",
     overwrite: bool = True,
+    file_type: str | None = None,
 ) -> Dict[str, Any]:
     bucket = _get_bucket()
     source_blob = bucket.blob(object_name)
@@ -670,9 +704,8 @@ def import_gcs_object(
         _ensure_storage_capacity(size)
         overwritten = False
 
-    suffix = Path(filename).suffix.lower()
-    file_type = {".vtt": "vtt", ".txt": "text", ".mp3": "audio", ".mp4": "video", ".wav": "audio", ".m4a": "audio"}.get(suffix, "other")
-    file_info = {"name": filename, "type": file_type, "folder": folder_path, "size": size}
+    stored_type = _library_file_type(filename, file_type)
+    file_info = {"name": filename, "type": stored_type, "folder": folder_path, "size": size}
     destination_name = _file_blob_name(file_id)
     stored_in_gcs = False
 
@@ -876,6 +909,14 @@ def delete_file(file_id: str) -> bool:
     except Exception:
         pass
     del index["files"][file_id]
+    for file_info in index.get("files", {}).values():
+        audio_dubs = file_info.get("cinema_audio_dubs")
+        if isinstance(audio_dubs, dict):
+            file_info["cinema_audio_dubs"] = {
+                language: audio_id
+                for language, audio_id in audio_dubs.items()
+                if audio_id != file_id
+            }
     _save_index(index)
     return True
 
@@ -945,6 +986,17 @@ def list_all_vtt_files() -> List[Dict[str, Any]]:
     return out
 
 
+def list_all_audio_files() -> List[Dict[str, Any]]:
+    index = _load_index()
+    out = [
+        {"id": file_id, "name": file_info.get("name", ""), "folder": file_info.get("folder", "")}
+        for file_id, file_info in index.get("files", {}).items()
+        if file_info.get("type") == "audio"
+    ]
+    out.sort(key=lambda item: (item["folder"].lower(), item["name"].lower()))
+    return out
+
+
 def set_cinema_metadata(
     file_id: str,
     *,
@@ -954,6 +1006,7 @@ def set_cinema_metadata(
     cover_type: str,
     cover_second: float,
     subtitles: Dict[str, str],
+    audio_dubs: Dict[str, str] | None = None,
     has_cinema_cover: bool | None = None,
 ) -> bool:
     index = _load_index()
@@ -966,11 +1019,116 @@ def set_cinema_metadata(
     entry["cinema_cover_type"] = cover_type if cover_type in ("frame", "upload") else "frame"
     entry["cinema_cover_second"] = float(cover_second)
     entry["cinema_subtitles"] = dict(subtitles or {})
+    if audio_dubs is not None:
+        entry["cinema_audio_dubs"] = dict(audio_dubs)
     if has_cinema_cover is not None:
         entry["cinema_has_cover"] = bool(has_cinema_cover)
     entry["cinema_updated_at"] = time.time()
     _save_index(index)
     return True
+
+
+def attach_generated_subtitle(
+    video_id: str,
+    vtt_id: str,
+    languages: List[str],
+) -> bool:
+    """Attach a generated VTT without replacing any existing language mapping."""
+    index = _load_index()
+    files = index.get("files", {})
+    video = files.get(video_id)
+    subtitle = files.get(vtt_id)
+    if not video or video.get("type") != "video":
+        return False
+    if not subtitle or subtitle.get("type") != "vtt":
+        return False
+
+    subtitle["linked_video_id"] = video_id
+    cleaned_languages = sorted(
+        {str(language).strip().lower() for language in languages if str(language).strip()}
+    )
+    if len(cleaned_languages) == 1:
+        subtitle["language"] = cleaned_languages[0]
+    elif cleaned_languages:
+        subtitle["languages"] = cleaned_languages
+
+    mappings = video.setdefault("cinema_subtitles", {})
+    for language in cleaned_languages:
+        mappings.setdefault(language, vtt_id)
+    _save_index(index)
+    return True
+
+
+def preserve_linked_subtitle_filename(filename: str, folder_path: str = "") -> str:
+    """Choose a free name when an upload would overwrite an already-linked VTT."""
+    index = _load_index()
+    folder_path = _norm_lib_path(folder_path)
+    linked_ids = {
+        subtitle_id
+        for item in index.get("files", {}).values()
+        if item.get("type") == "video"
+        for subtitle_id in (item.get("cinema_subtitles") or {}).values()
+    }
+    linked_ids.update(
+        file_id
+        for file_id, item in index.get("files", {}).items()
+        if item.get("linked_video_id")
+    )
+    collides_with_linked = any(
+        file_id in linked_ids
+        and _norm_lib_path(item.get("folder", "")) == folder_path
+        and item.get("name") == filename
+        for file_id, item in index.get("files", {}).items()
+    )
+    if not collides_with_linked:
+        return filename
+
+    stem = Path(filename).stem
+    suffix = Path(filename).suffix
+    existing_names = {
+        item.get("name")
+        for item in index.get("files", {}).values()
+        if _norm_lib_path(item.get("folder", "")) == folder_path
+    }
+    copy_number = 2
+    while True:
+        candidate = f"{stem} ({copy_number}){suffix}"
+        if candidate not in existing_names:
+            return candidate
+        copy_number += 1
+
+
+def link_subtitle_by_filename(vtt_id: str, match_name: str | None = None) -> bool:
+    """Link a VTT named ``<video>_sub_<language>.vtt`` when its video is unambiguous."""
+    index = _load_index()
+    files = index.get("files", {})
+    subtitle = files.get(vtt_id)
+    if not subtitle or subtitle.get("type") != "vtt":
+        return False
+    stem = Path(match_name or subtitle.get("name", "")).stem
+    separator = stem.lower().rfind("_sub_")
+    if separator < 0:
+        return False
+    video_stem = stem[:separator]
+    language_suffix = stem[separator + len("_sub_"):]
+    languages = language_suffix.lower().split("_")
+    if not video_stem or not languages or any(
+        len(language) not in (2, 3) or not language.isalpha()
+        for language in languages
+    ):
+        return False
+
+    folder_path = _norm_lib_path(subtitle.get("folder", ""))
+    candidates = [
+        file_id
+        for file_id, item in files.items()
+        if item.get("type") == "video"
+        and _norm_lib_path(item.get("folder", "")) == folder_path
+        and Path(item.get("name", "")).stem.casefold() == video_stem.casefold()
+    ]
+    if len(candidates) != 1:
+        return False
+    return attach_generated_subtitle(candidates[0], vtt_id, languages)
 
 
 def update_file(file_id: str, file_data: bytes, filename: str | None = None) -> bool:
@@ -984,8 +1142,10 @@ def update_file(file_id: str, file_data: bytes, filename: str | None = None) -> 
     index["files"][file_id]["size"] = len(file_data)
     if filename:
         index["files"][file_id]["name"] = filename
-        suffix = Path(filename).suffix.lower()
-        index["files"][file_id]["type"] = {".vtt": "vtt", ".txt": "text", ".mp3": "audio", ".mp4": "video", ".wav": "audio", ".m4a": "audio"}.get(suffix, "other")
+        index["files"][file_id]["type"] = _library_file_type(
+            filename,
+            index["files"][file_id].get("type"),
+        )
     _save_index(index)
     return True
 

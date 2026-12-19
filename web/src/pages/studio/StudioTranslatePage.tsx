@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Languages } from 'lucide-react';
 import { StudioPageShell } from '@/components/studio/StudioPageShell';
 import { FileSourcePicker } from '@/components/ui/FileSourcePicker';
@@ -15,6 +15,7 @@ import {
   type JobProgress,
 } from '@/lib/jobs';
 import { resolveAsFile, saveJobToLibrary } from '@/lib/studio';
+import { uploadLibraryFile } from '@/lib/libraryUpload';
 import type { FileSource } from '@/types';
 import { useAuth } from '@/context/AuthContext';
 
@@ -26,7 +27,14 @@ export function StudioTranslatePage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [librarySaved, setLibrarySaved] = useState(false);
+  const [librarySaveError, setLibrarySaveError] = useState<string | null>(null);
+  const progressRef = useRef<JobProgress | null>(null);
   const persistenceKey = user ? `translation:${user.uid}` : null;
+
+  function getCurrentProgress(): JobProgress | null {
+    return progressRef.current;
+  }
 
   useEffect(() => {
     if (!user || !persistenceKey) return;
@@ -53,22 +61,68 @@ export function StudioTranslatePage() {
     }
     setBusy(true);
     setError(null);
+    setLibrarySaved(false);
+    setLibrarySaveError(null);
+    progressRef.current = null;
+    setProgress(null);
     try {
-      const inputName = file.kind === 'local' ? file.file.name : file.name;
+      let source = file;
+      if (source.kind === 'local') {
+        setProgress({ phase: 'uploading', progress: 1, message: 'Enregistrement dans la bibliothèque…' });
+        const uploaded = await uploadLibraryFile(
+          source.file,
+          '',
+          '',
+          (uploadProgress, message) => {
+            setProgress({ phase: 'uploading', progress: uploadProgress, message });
+          },
+        );
+        if (!uploaded.id) throw new Error('Le téléversement n’a pas retourné l’identifiant du fichier.');
+        source = {
+          kind: 'library',
+          libraryId: uploaded.id,
+          name: uploaded.name || source.file.name,
+          linkedVideoId: uploaded.linked_video_id,
+        };
+      }
+      const inputName = source.name;
       const isTxt = inputName.toLowerCase().endsWith('.txt');
       const fd = new FormData();
-      fd.append('file', await resolveAsFile(file));
+      fd.append('file', await resolveAsFile(source));
       fd.append('languages', langs.join(','));
       await runJob({
         endpoint: '/api/translate',
         formData: fd,
         downloadName: isTxt ? 'translated.txt' : 'translated.vtt',
         resultUrlSuffix: isTxt ? '.txt' : '.vtt',
-        saveMeta: { inputFileName: inputName, librarySuffix: 'translated' },
+        saveMeta: {
+          inputFileName: inputName,
+          librarySuffix: isTxt ? 'translated' : `sub_${langs.join('_')}`,
+          linkedVideoId: source.kind === 'library' ? source.linkedVideoId : undefined,
+        },
         persistenceKey: persistenceKey || undefined,
         ownerUid: user?.uid,
-        onProgress: setProgress,
+        onProgress: (next) => {
+          progressRef.current = next;
+          setProgress(next);
+        },
       });
+      const completed = getCurrentProgress();
+      if (!isTxt && completed?.phase === 'done' && completed.jobId && completed.downloadName) {
+        try {
+          await saveJobToLibrary(completed.jobId, completed.downloadName, '.vtt', {
+            videoId: completed.linkedVideoId,
+            languages: langs,
+          });
+          setLibrarySaved(true);
+        } catch (saveError) {
+          setLibrarySaveError(
+            saveError instanceof Error
+              ? `La traduction est terminée, mais l’enregistrement dans la bibliothèque a échoué : ${saveError.message}`
+              : 'La traduction est terminée, mais l’enregistrement dans la bibliothèque a échoué.',
+          );
+        }
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Erreur');
     } finally {
@@ -110,21 +164,28 @@ export function StudioTranslatePage() {
             : undefined
         }
         onSaveToLibrary={
-          progress?.jobId
+          progress?.resultSuffix === '.txt' && progress.jobId
             ? () =>
                 void saveJobToLibrary(
                   progress.jobId!,
-                  progress.downloadName || 'translated.vtt',
-                  progress.resultSuffix || '.vtt',
+                  progress.downloadName || 'translated.txt',
+                  '.txt',
                 )
             : undefined
         }
       />
+      {librarySaved ? <div className="message">Traduction enregistrée dans la Bibliothèque.</div> : null}
+      {librarySaveError ? <div className="message error" role="alert">{librarySaveError}</div> : null}
       <LibPickerModal
         open={pickerOpen}
         filterTypes={['vtt', 'text']}
         onClose={() => setPickerOpen(false)}
-        onSelect={(f) => setFile({ kind: 'library', libraryId: f.libraryId, name: f.name })}
+        onSelect={(f) => setFile({
+          kind: 'library',
+          libraryId: f.id,
+          name: f.name,
+          linkedVideoId: f.linked_video_id,
+        })}
       />
     </StudioPageShell>
   );

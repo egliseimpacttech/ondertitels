@@ -97,7 +97,7 @@ def local_transcribe_file(
     if lang in ("", "auto"):
         lang = None
 
-    segments_iter, _info = model.transcribe(
+    segments_iter, info = model.transcribe(
         str(path),
         language=lang,
         vad_filter=bool(vad_filter),
@@ -120,6 +120,7 @@ def local_transcribe_file(
                 "start": float(getattr(seg, "start", 0.0) or 0.0),
                 "end": float(getattr(seg, "end", 0.0) or 0.0),
                 "text": text,
+                "language": getattr(info, "language", None),
             }
         )
 

@@ -10,6 +10,8 @@ type CinemaShareLink = {
   token: string | null;
 };
 
+const MAX_SUBTITLE_LANGUAGES = 4;
+
 function cinemaShareUrl(tenantId: string, token: string) {
   return `${window.location.origin}/share/cinema/${encodeURIComponent(tenantId)}/${encodeURIComponent(token)}`;
 }
@@ -49,12 +51,13 @@ function CinemaThumb({ item }: { item: CinemaItem }) {
   );
 }
 
-export function CinemaPage() {
+export function CinemaPage({ embedded = false }: { embedded?: boolean }) {
   const { isAdmin } = useAuth();
   const [catalog, setCatalog] = useState<CinemaCatalog | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [featuredId, setFeaturedId] = useState('');
-  const [lang, setLang] = useState('nl');
+  const [subtitleLanguages, setSubtitleLanguages] = useState<string[]>([]);
+  const [audioLang, setAudioLang] = useState('original');
   const [heroCover, setHeroCover] = useState<string | null>(null);
   const [shareUrl, setShareUrl] = useState('');
   const [shareMessage, setShareMessage] = useState('');
@@ -136,10 +139,11 @@ export function CinemaPage() {
 
   useEffect(() => {
     const first = featured?.languages?.[0]?.code;
-    setLang(first || 'none');
+    setSubtitleLanguages(first ? [first] : []);
+    setAudioLang('original');
   }, [featured?.id, featured?.languages]);
 
-  async function watch(item: CinemaItem, langCode: string) {
+  async function watch(item: CinemaItem, subtitleCodes: string[], audioCode: string) {
     const tok = await ensureIdToken();
     if (!tok) {
       alert('Connexion requise');
@@ -158,7 +162,14 @@ export function CinemaPage() {
       return;
     }
     const q = new URLSearchParams();
-    q.set('lang', langCode === 'none' ? 'none' : langCode || 'nl');
+    if (subtitleCodes.length) {
+      subtitleCodes.slice(0, MAX_SUBTITLE_LANGUAGES).forEach((code, index) => {
+        q.set(index === 0 ? 'lang' : `lang${index + 1}`, code);
+      });
+    } else {
+      q.set('lang', 'none');
+    }
+    q.set('aud', audioCode || 'original');
     q.set('token', tok);
     window.location.href = `${apiBase}/api/cinema/watch/${encodeURIComponent(item.id)}?${q.toString()}`;
   }
@@ -205,12 +216,12 @@ export function CinemaPage() {
   const audios = catalog?.audios || [];
 
   return (
-    <div className="page page--cinema">
+    <div className={embedded ? 'cinema-embedded' : 'page page--cinema'}>
       {isAdmin ? (
         <section className="cinema-share-panel">
           <div>
-            <h2>Partager le Cinéma</h2>
-            <p>Le lien donne accès uniquement aux vidéos publiées et à leurs sous-titres.</p>
+            <h2>Partager le service de streaming</h2>
+            <p>Le lien donne accès uniquement aux vidéos publiées, à leurs sous-titres et aux pistes audio associées.</p>
             <p>Quiconque possède ce lien peut le transmettre et regarder ces vidéos.</p>
           </div>
           <div className="cinema-share-actions">
@@ -230,7 +241,7 @@ export function CinemaPage() {
               readOnly
               value={shareUrl}
               onFocus={(event) => event.currentTarget.select()}
-              aria-label="Lien public du Cinéma"
+              aria-label="Lien public du service de streaming"
             />
           ) : null}
           {shareMessage ? <p className="cinema-share-message" role="status">{shareMessage}</p> : null}
@@ -239,7 +250,7 @@ export function CinemaPage() {
       ) : null}
       {error ? <div className="message error" style={{ margin: 24 }}>{error}</div> : null}
       {!catalog && !error ? (
-        <div className="empty-msg cinema-loading">Chargement du Cinéma…</div>
+        <div className="empty-msg cinema-loading">Chargement du service de streaming…</div>
       ) : null}
 
       {featured ? (
@@ -248,29 +259,56 @@ export function CinemaPage() {
           <div className="cinema-hero-content">
             <span className="cinema-kicker">À la une</span>
             <h2>{featured.title || featured.name}</h2>
-            <p>{featured.description || 'Contenu publié dans votre bibliothèque cinéma.'}</p>
+            <p>{featured.description || 'Contenu publié dans le service de streaming.'}</p>
             <div className="cinema-hero-actions">
               {(featured.kind || 'video') === 'video' ? (
-                <label style={{ display: 'grid', gap: 6, fontSize: '0.82rem' }}>
-                  Langue des sous-titres
-                  <select
-                    className="cinema-lang-select"
-                    value={lang}
-                    onChange={(e) => setLang(e.target.value)}
-                  >
-                    {(featured.languages || []).length === 0 ? (
-                      <option value="none">Aucun sous-titre</option>
-                    ) : (
-                      (featured.languages || []).map((L) => (
-                        <option key={L.code} value={L.code}>
-                          {L.name}
-                        </option>
-                      ))
-                    )}
-                  </select>
-                </label>
+                <>
+                  {(featured.languages || []).length ? (
+                    <fieldset className="cinema-subtitle-picker">
+                      <legend>Sous-titres (jusqu’à {MAX_SUBTITLE_LANGUAGES} langues)</legend>
+                      {(featured.languages || []).map((item) => {
+                        const selected = subtitleLanguages.includes(item.code);
+                        return (
+                          <label className="cinema-subtitle-option" key={item.code}>
+                            <input
+                              type="checkbox"
+                              checked={selected}
+                              disabled={!selected && subtitleLanguages.length >= MAX_SUBTITLE_LANGUAGES}
+                              onChange={() => setSubtitleLanguages((current) =>
+                                selected
+                                  ? current.filter((code) => code !== item.code)
+                                  : [...current, item.code],
+                              )}
+                            />
+                            <span>{item.name}</span>
+                          </label>
+                        );
+                      })}
+                      <span className="cinema-subtitle-picker-hint">
+                        Aucune case cochée : aucun sous-titre.
+                      </span>
+                    </fieldset>
+                  ) : null}
+                  {(featured.audio_languages || []).length ? (
+                    <label style={{ display: 'grid', gap: 6, fontSize: '0.82rem' }}>
+                      Langue audio
+                      <select
+                        className="cinema-lang-select"
+                        value={audioLang}
+                        onChange={(event) => setAudioLang(event.target.value)}
+                      >
+                        <option value="original">Audio original</option>
+                        {(featured.audio_languages || []).map((audio) => (
+                          <option key={audio.code} value={audio.code}>
+                            {audio.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
+                </>
               ) : null}
-              <Button variant="accent" onClick={() => void watch(featured, lang)}>
+              <Button variant="accent" onClick={() => void watch(featured, subtitleLanguages, audioLang)}>
                 {(featured.kind || 'video') === 'audio'
                   ? 'Lire l’audio'
                   : (featured.kind || 'video') === 'ebook'
@@ -281,7 +319,7 @@ export function CinemaPage() {
           </div>
         </section>
       ) : catalog ? (
-        <div className="cinema-empty empty-msg">Aucun contenu publié dans le Cinéma pour le moment.</div>
+        <div className="cinema-empty empty-msg">Aucun contenu publié dans le service de streaming pour le moment.</div>
       ) : null}
 
       <div className="cinema-rows">

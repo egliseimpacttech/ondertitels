@@ -4,6 +4,7 @@ import { Mic, MicOff, Radio, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { LangGrid } from '@/components/ui/LangGrid';
 import { apiBase, apiFetch, readErrorDetail } from '@/lib/api';
+import { pickAudioRecordingMime } from '@/lib/audioRecording';
 import { TARGET_LANGUAGES } from '@/lib/languages';
 
 type LiveLine = {
@@ -29,21 +30,6 @@ const SOURCE_OPTIONS = [
   { code: 'en', label: 'Anglais' },
   ...TARGET_LANGUAGES.filter((l) => !['fr', 'nl', 'en'].includes(l.code)),
 ];
-
-function pickRecorderMime(): string {
-  const candidates = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
-    'audio/ogg;codecs=opus',
-  ];
-  for (const type of candidates) {
-    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(type)) {
-      return type;
-    }
-  }
-  return '';
-}
 
 export function LiveTranslatePage() {
   const [listening, setListening] = useState(false);
@@ -165,7 +151,7 @@ export function LiveTranslatePage() {
         },
       });
       mediaRef.current = stream;
-      const mime = pickRecorderMime();
+      const mime = pickAudioRecordingMime();
 
       const startSegment = () => {
         if (!listeningRef.current || !mediaRef.current) return;
@@ -252,8 +238,8 @@ export function LiveTranslatePage() {
         <p className="hero-kicker">Culte en direct</p>
         <h1>Traduction live</h1>
         <p>
-          Parlez au micro. ASR local (faster-whisper). Vertaling: DeepL/OpenAI als keys
-          aanwezig zijn (snel), anders Ollama.
+          Parlez au micro. ASR ElevenLabs Scribe v2. Vertaling: DeepL/OpenAI als keys
+          aanwezig zijn, anders Ollama.
         </p>
       </motion.section>
 
@@ -351,7 +337,7 @@ export function LiveTranslatePage() {
                         ? 'DeepL/OpenAI'
                         : mtProvider || '—'
                 }.`
-              : ' Setup : pip install faster-whisper + ollama pull qwen2.5:7b'}
+              : ' Setup : configurez ELEVENLABS_API_KEY pour la transcription live.'}
           </p>
         </aside>
 

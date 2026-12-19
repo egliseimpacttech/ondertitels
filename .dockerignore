@@ -1,6 +1,9 @@
 /uploads/
 /output/
 /library/
+library_index.json
+.tmp_gcs_index.json
+.tmp_merged_index.json
 __pycache__/
 .venv/
 .git/

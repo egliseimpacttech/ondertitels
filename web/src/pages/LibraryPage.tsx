@@ -11,7 +11,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui/Button';
 import { JobResult } from '@/components/ui/JobResult';
@@ -29,14 +29,20 @@ import { runBackgroundUpload } from '@/lib/backgroundUploads';
 import { runJob, type JobProgress } from '@/lib/jobs';
 import { uploadLibraryFile } from '@/lib/libraryUpload';
 import { CINEMA_LANG_ROWS } from '@/lib/languages';
+import { WorkspacePage } from './WorkspacePage';
+import { CinemaPage } from './CinemaPage';
 import type { CinemaMeta, LibraryFile, LibraryFolder, LibraryListing, VttListItem } from '@/types';
 import { VIEW_PATHS } from '@/types';
 
 type CinemaSubtitleSelection = { language: string; vttId: string };
+type CinemaAudioSelection = { language: string; audioId: string };
 
 export function LibraryPage() {
   const { isAdmin } = useAuth();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedTab = searchParams.get('tab');
+  const activeTab = requestedTab === 'editor' || requestedTab === 'public' ? requestedTab : 'files';
   const [path, setPath] = useState('');
   const [data, setData] = useState<LibraryListing | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -59,8 +65,11 @@ export function LibraryPage() {
   const [coverType, setCoverType] = useState<'frame' | 'upload'>('frame');
   const [coverSecond, setCoverSecond] = useState('0');
   const [coverFile, setCoverFile] = useState<File | null>(null);
+  const [existingCoverUrl, setExistingCoverUrl] = useState<string | null>(null);
   const [vttOptions, setVttOptions] = useState<VttListItem[]>([]);
   const [subs, setSubs] = useState<CinemaSubtitleSelection[]>([]);
+  const [audioOptions, setAudioOptions] = useState<VttListItem[]>([]);
+  const [audioDubs, setAudioDubs] = useState<CinemaAudioSelection[]>([]);
   const [cinemaSaveError, setCinemaSaveError] = useState<string | null>(null);
   const [cinemaSaving, setCinemaSaving] = useState(false);
   const [dragFileId, setDragFileId] = useState<string | null>(null);
@@ -81,6 +90,12 @@ export function LibraryPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    return () => {
+      if (existingCoverUrl) URL.revokeObjectURL(existingCoverUrl);
+    };
+  }, [existingCoverUrl]);
 
   useEffect(() => {
     const close = (event: Event) => {
@@ -195,11 +210,12 @@ export function LibraryPage() {
 
   async function openCinema(file: LibraryFile) {
     if (!['video', 'text', 'audio'].includes(file.type)) {
-      alert('Le Cinéma accepte seulement des vidéos, textes et audios.');
+      alert('Le service de streaming accepte seulement des vidéos, textes et audios.');
       return;
     }
     setCinemaFileId(file.id);
     setCoverFile(null);
+    setExistingCoverUrl(null);
     setCinemaSaveError(null);
     try {
       const meta = await apiJson<CinemaMeta>(`${apiBase}/api/library/file/${file.id}/cinema`);
@@ -208,18 +224,56 @@ export function LibraryPage() {
       setCinemaTitle(meta.cinema_title || '');
       setCinemaDesc(meta.cinema_description || '');
       setCoverType(meta.cinema_cover_type === 'upload' ? 'upload' : 'frame');
+      setCoverSecond(String(meta.cinema_cover_second ?? 0));
       const savedSubs = Object.entries(meta.cinema_subtitles || {}).map(([language, vttId]) => ({
         language,
         vttId,
       }));
       setSubs(savedSubs.length ? savedSubs : [{ language: '', vttId: '' }]);
+      if (meta.cinema_has_cover) {
+        try {
+          const coverResponse = await apiFetch(
+            `${apiBase}/api/cinema/cover/${encodeURIComponent(file.id)}?v=${Date.now()}`,
+          );
+          if (coverResponse.ok) {
+            setExistingCoverUrl(URL.createObjectURL(await coverResponse.blob()));
+          }
+        } catch {
+          setExistingCoverUrl(null);
+        }
+      }
       if ((meta.file_type || file.type) === 'video') {
-        const vttData = await apiJson<{ items?: VttListItem[]; files?: VttListItem[] }>(
-          `${apiBase}/api/library/vtt-list`,
-        );
+        const [vttData, audioData] = await Promise.all([
+          apiJson<{ items?: VttListItem[]; files?: VttListItem[] }>(
+            `${apiBase}/api/library/vtt-list`,
+          ),
+          apiJson<{ items?: VttListItem[] }>(`${apiBase}/api/library/audio-list`),
+        ]);
         setVttOptions(vttData.items || vttData.files || []);
+        const nextAudioOptions = audioData.items || [];
+        setAudioOptions(nextAudioOptions);
+        const savedAudioDubs = Object.entries(meta.cinema_audio_dubs || {})
+          .map(([language, audioId]) => ({ language, audioId }))
+          .filter((row) => nextAudioOptions.some((option) => option.id === row.audioId));
+        if (savedAudioDubs.length) {
+          setAudioDubs(savedAudioDubs);
+        } else {
+          const videoStem = file.name.replace(/\.[^.]+$/, '').toLowerCase();
+          const inferred = nextAudioOptions.flatMap((option) => {
+            if ((option.folder || '') !== path) return [];
+            const match = /^(.*)_dub_([a-z]{2,3})$/i.exec(
+              option.name.replace(/\.[^.]+$/, ''),
+            );
+            return match && match[1].toLowerCase() === videoStem
+              ? [{ language: match[2].toLowerCase(), audioId: option.id }]
+              : [];
+          });
+          setAudioDubs(inferred.length ? inferred : [{ language: '', audioId: '' }]);
+        }
       } else {
         setVttOptions([]);
+        setAudioOptions([]);
+        setAudioDubs([]);
       }
       setCinemaModal(true);
     } catch (e) {
@@ -244,6 +298,23 @@ export function LibraryPage() {
     });
   }
 
+  function updateAudioRow(index: number, patch: Partial<CinemaAudioSelection>) {
+    setAudioDubs((rows) => rows.map((row, rowIndex) =>
+      rowIndex === index ? { ...row, ...patch } : row,
+    ));
+  }
+
+  function addAudioRow() {
+    setAudioDubs((rows) => [...rows, { language: '', audioId: '' }]);
+  }
+
+  function removeAudioRow(index: number) {
+    setAudioDubs((rows) => {
+      const next = rows.filter((_, rowIndex) => rowIndex !== index);
+      return next.length ? next : [{ language: '', audioId: '' }];
+    });
+  }
+
   async function saveCinema(publish: boolean) {
     setCinemaSaveError(null);
     if (
@@ -253,10 +324,21 @@ export function LibraryPage() {
       setCinemaSaveError('Choisissez une langue et un fichier VTT pour chaque ligne commencée.');
       return;
     }
+    if (
+      publish &&
+      audioDubs.some((row) => Boolean(row.language) !== Boolean(row.audioId))
+    ) {
+      setCinemaSaveError('Choisissez une langue et un fichier audio pour chaque ligne commencée.');
+      return;
+    }
 
     const selectedSubs: Record<string, string> = {};
     for (const row of subs) {
       if (row.language && row.vttId) selectedSubs[row.language] = row.vttId;
+    }
+    const selectedAudioDubs: Record<string, string> = {};
+    for (const row of audioDubs) {
+      if (row.language && row.audioId) selectedAudioDubs[row.language] = row.audioId;
     }
     const fd = new FormData();
     fd.append('public', publish ? 'true' : 'false');
@@ -265,6 +347,7 @@ export function LibraryPage() {
     fd.append('cover_type', coverType);
     fd.append('cover_second', coverSecond);
     fd.append('subtitles_json', JSON.stringify(selectedSubs));
+    fd.append('audio_dubs_json', JSON.stringify(selectedAudioDubs));
     if (coverType === 'upload' && coverFile) fd.append('cover_file', coverFile);
     setCinemaSaving(true);
     try {
@@ -273,12 +356,13 @@ export function LibraryPage() {
         fd,
       );
       setCinemaModal(false);
+      await load();
       alert(
         publish
           ? cinemaPublished
-            ? 'Mise à jour enregistrée dans le Cinéma.'
-            : 'Publié sur le Cinéma.'
-          : 'Retiré du Cinéma.',
+            ? 'Mise à jour enregistrée dans le service de streaming.'
+            : 'Publié dans le service de streaming.'
+          : 'Retiré uniquement du lien public. Le fichier reste dans la Bibliothèque.',
       );
     } catch (e) {
       setCinemaSaveError(e instanceof Error ? e.message : 'Échec de la publication.');
@@ -313,11 +397,93 @@ export function LibraryPage() {
 
   const parts = path ? path.split('/') : [];
 
+  if (activeTab === 'editor') {
+    return (
+      <div className="page page--wide">
+        <h1 style={{ marginTop: 0 }}>Bibliothèque</h1>
+        <div className="toolbar" role="tablist" aria-label="Sections de la bibliothèque">
+          <Button
+            variant="secondary"
+            role="tab"
+            aria-selected={false}
+            onClick={() => setSearchParams({})}
+          >
+            Fichiers
+          </Button>
+          <Button role="tab" aria-selected onClick={() => setSearchParams({ tab: 'editor' })}>
+            Éditeur vidéo
+          </Button>
+          <Button
+            variant="secondary"
+            role="tab"
+            aria-selected={false}
+            onClick={() => setSearchParams({ tab: 'public' })}
+          >
+            Service de streaming
+          </Button>
+        </div>
+        <WorkspacePage embedded onFileSaved={() => void load()} />
+      </div>
+    );
+  }
+
+  if (activeTab === 'public') {
+    return (
+      <div className="page page--wide">
+        <h1 style={{ marginTop: 0 }}>Bibliothèque</h1>
+        <div className="toolbar" role="tablist" aria-label="Sections de la bibliothèque">
+          <Button
+            variant="secondary"
+            role="tab"
+            aria-selected={false}
+            onClick={() => setSearchParams({})}
+          >
+            Fichiers
+          </Button>
+          <Button
+            variant="secondary"
+            role="tab"
+            aria-selected={false}
+            onClick={() => setSearchParams({ tab: 'editor' })}
+          >
+            Éditeur vidéo
+          </Button>
+          <Button role="tab" aria-selected>
+            Service de streaming
+          </Button>
+        </div>
+        <CinemaPage embedded />
+      </div>
+    );
+  }
+
   return (
     <div className="page page--wide">
       <h1 style={{ marginTop: 0 }}>Bibliothèque</h1>
+      <div className="toolbar" role="tablist" aria-label="Sections de la bibliothèque">
+        <Button role="tab" aria-selected onClick={() => setSearchParams({})}>
+          Fichiers
+        </Button>
+        <Button
+          variant="secondary"
+          role="tab"
+          aria-selected={false}
+          onClick={() => setSearchParams({ tab: 'editor' })}
+        >
+          Éditeur vidéo
+        </Button>
+        <Button
+          variant="secondary"
+          role="tab"
+          aria-selected={false}
+          onClick={() => setSearchParams({ tab: 'public' })}
+        >
+          Service de streaming
+        </Button>
+      </div>
       <p style={{ color: 'rgba(12,22,18,0.65)' }}>
-        Organisez vos fichiers VTT, audio et vidéo. Glissez un fichier vers un dossier pour le déplacer.
+        Gérez vos fichiers et choisissez s’ils restent privés ou sont publiés dans le service de streaming partageable.
+        Glissez un fichier vers un dossier pour le déplacer.
       </p>
 
       <div className="toolbar">
@@ -335,7 +501,7 @@ export function LibraryPage() {
           ref={uploadRef}
           type="file"
           multiple
-          accept=".vtt,.txt,.mp3,.mp4,.wav,.m4a"
+          accept=".vtt,.txt,.mp3,.mp4,.wav,.m4a,.webm,.ogg"
           style={{ display: 'none' }}
           onChange={(e) => {
             if (e.target.files) void uploadFiles(e.target.files);
@@ -463,6 +629,14 @@ export function LibraryPage() {
             onDragStart={() => setDragFileId(file.id)}
             onDragEnd={() => setDragFileId(null)}
             onOpen={() => void openItem(file)}
+            onEdit={() => {
+              if (file.type !== 'video') return;
+              sessionStorage.setItem(
+                'workspace_video_prefill',
+                JSON.stringify({ videoId: file.id, name: file.name, folder: path }),
+              );
+              setSearchParams({ tab: 'editor' });
+            }}
             onDownload={() => void downloadViaApi(`${apiBase}/api/library/file/${file.id}`, file.name)}
             onDelete={async () => {
               if (!confirm('Supprimer ce fichier ?')) return;
@@ -527,36 +701,45 @@ export function LibraryPage() {
 
       <Modal
         open={cinemaModal}
-        title={cinemaPublished ? 'Modifier le contenu publié dans le Cinéma' : 'Publier sur le Cinéma'}
+        title={cinemaPublished ? 'Modifier le service de streaming' : 'Visibilité dans le service de streaming'}
         onClose={() => setCinemaModal(false)}
         dark
         wide
         footer={
           <>
             <Button disabled={cinemaSaving} onClick={() => void saveCinema(true)}>
-              {cinemaPublished ? 'Mettre à jour dans le Cinéma' : 'Enregistrer et publier'}
+              {cinemaPublished
+                ? 'Enregistrer les modifications'
+                : '                Publier dans le service de streaming (inclure dans le lien)'}
             </Button>
-            <Button
-              variant="secondary"
-              disabled={cinemaSaving}
-              onClick={() => void saveCinema(false)}
-            >
-              Retirer du Cinéma
-            </Button>
+            {cinemaPublished ? (
+              <Button
+                variant="secondary"
+                disabled={cinemaSaving}
+                onClick={() => void saveCinema(false)}
+              >
+                Retirer uniquement du lien public
+              </Button>
+            ) : null}
             <Button variant="secondary" disabled={cinemaSaving} onClick={() => setCinemaModal(false)}>
               Annuler
             </Button>
           </>
         }
       >
+        <p className="cinema-subtitle-help">
+          {cinemaPublished
+            ? 'Ce contenu est visible via le lien public. Le retirer du lien ne supprime pas le fichier de la Bibliothèque.'
+            : 'Privé : le fichier reste dans la Bibliothèque pour les utilisateurs autorisés, mais n’apparaît pas dans le lien public.'}
+        </p>
         {cinemaPublished ? (
           <p className="cinema-subtitle-help">
-            La vidéo déjà dans la Bibliothèque est conservée. Modifier cette fiche ne téléverse pas
-            la vidéo une nouvelle fois.
+            Le fichier déjà dans la Bibliothèque est conservé. Modifier cette fiche ne le téléverse
+            pas une nouvelle fois.
           </p>
         ) : null}
         <label className="field">
-          <span>Titre affiché dans le Cinéma</span>
+          <span>Titre affiché dans le service de streaming</span>
           <input
             value={cinemaTitle}
             onChange={(e) => setCinemaTitle(e.target.value)}
@@ -598,6 +781,18 @@ export function LibraryPage() {
                   accept="image/*"
                   onChange={(e) => setCoverFile(e.target.files?.[0] || null)}
                 />
+                {existingCoverUrl ? (
+                  <div style={{ marginTop: 8 }}>
+                    <img
+                      src={existingCoverUrl}
+                      alt="Couverture actuelle"
+                      style={{ maxWidth: 220, maxHeight: 124, borderRadius: 8, objectFit: 'cover' }}
+                    />
+                    <div className="cinema-subtitle-help">
+                      Couverture actuelle enregistrée. Aucun nouveau fichier n'est nécessaire.
+                    </div>
+                  </div>
+                ) : null}
               </label>
             )}
             <div className="panel-title" style={{ marginTop: 16, fontSize: '0.95rem' }}>
@@ -666,6 +861,76 @@ export function LibraryPage() {
             </div>
             <Button variant="secondary" size="sm" onClick={addSubtitleRow}>
               <Plus size={15} /> Ajouter des sous-titres
+            </Button>
+            <div className="panel-title" style={{ marginTop: 16, fontSize: '0.95rem' }}>
+              Audio doublage
+            </div>
+            <p className="cinema-subtitle-help">
+              Associez une piste audio et sa langue. Les spectateurs pourront choisir cette piste.
+            </p>
+            {!audioOptions.length ? (
+              <div className="empty-msg">Aucun fichier audio dans la Bibliothèque.</div>
+            ) : null}
+            <div className="cinema-subtitle-list">
+              {audioDubs.map((row, index) => (
+                <div className="cinema-subtitle-row" key={index}>
+                  <label className="field">
+                    <span>Langue</span>
+                    <select
+                      value={row.language}
+                      onChange={(event) => updateAudioRow(index, { language: event.target.value })}
+                    >
+                      <option value="">Choisir une langue</option>
+                      {CINEMA_LANG_ROWS.map((lang) => (
+                        <option
+                          key={lang.code}
+                          value={lang.code}
+                          disabled={audioDubs.some(
+                            (other, otherIndex) =>
+                              otherIndex !== index && other.language === lang.code,
+                          )}
+                        >
+                          {lang.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span>Fichier audio</span>
+                    <select
+                      value={row.audioId}
+                      onChange={(event) => updateAudioRow(index, { audioId: event.target.value })}
+                    >
+                      <option value="">Choisir un fichier audio</option>
+                      {audioOptions.map((audio) => (
+                        <option
+                          key={audio.id}
+                          value={audio.id}
+                          disabled={audioDubs.some(
+                            (other, otherIndex) =>
+                              otherIndex !== index && other.audioId === audio.id,
+                          )}
+                        >
+                          {audio.folder ? `${audio.folder}/` : ''}{audio.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="cinema-subtitle-remove"
+                    onClick={() => removeAudioRow(index)}
+                    disabled={audioDubs.length === 1}
+                    aria-label={`Supprimer la ligne d’audio ${index + 1}`}
+                  >
+                    <Trash2 size={15} />
+                  </Button>
+                </div>
+              ))}
+            </div>
+            <Button variant="secondary" size="sm" onClick={addAudioRow}>
+              <Plus size={15} /> Ajouter un audio doublage
             </Button>
           </>
         ) : null}
@@ -755,6 +1020,7 @@ function FileRow({
   onDragStart,
   onDragEnd,
   onOpen,
+  onEdit,
   onDownload,
   onDelete,
   onRename,
@@ -770,6 +1036,7 @@ function FileRow({
   onDragStart: () => void;
   onDragEnd: () => void;
   onOpen: () => void;
+  onEdit: () => void;
   onDownload: () => void;
   onDelete: () => void;
   onRename: () => void;
@@ -790,6 +1057,11 @@ function FileRow({
       <div className="file-icon">{icon}</div>
       <div className="file-name" onClick={onOpen}>
         {file.name}
+        {['video', 'text', 'audio'].includes(file.type) ? (
+          <small style={{ display: 'block', fontWeight: 500, opacity: 0.65 }}>
+            {file.cinema_public ? 'Public : lien partageable' : 'Privé : utilisateurs autorisés'}
+          </small>
+        ) : null}
       </div>
       <div className="file-actions">
         <Button variant="secondary" size="sm" onClick={onOpenMenu}>
@@ -800,8 +1072,13 @@ function FileRow({
             <button type="button" className="menu-item-btn" onClick={onOpen}>
               Ouvrir / modifier
             </button>
+            {file.type === 'video' ? (
+              <button type="button" className="menu-item-btn" onClick={onEdit}>
+                <Film size={14} /> Éditer vidéo et sous-titres
+              </button>
+            ) : null}
             <button type="button" className="menu-item-btn" onClick={onCinema}>
-              <Film size={14} /> Modifier Cinéma
+              <Film size={14} /> Visibilité / partage
             </button>
             {file.type === 'video' && file.name.toLowerCase().endsWith('.mp4') ? (
               <button

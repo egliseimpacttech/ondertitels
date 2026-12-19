@@ -7,7 +7,12 @@ export async function resolveAsFile(source: FileSource, fieldHint = 'file'): Pro
   return new File([blob], source.name || fieldHint, { type: blob.type || 'application/octet-stream' });
 }
 
-export async function saveJobToLibrary(jobId: string, filename: string, suffix: string) {
+export async function saveJobToLibrary(
+  jobId: string,
+  filename: string,
+  suffix: string,
+  link?: { videoId?: string; languages?: string[] },
+) {
   if (suffix === '_tts.zip') {
     const fd = new FormData();
     fd.append('job_id', jobId);
@@ -23,6 +28,10 @@ export async function saveJobToLibrary(jobId: string, filename: string, suffix: 
   const formData = new FormData();
   formData.append('file', blob, filename);
   formData.append('folder', '');
+  if (link?.videoId && link.languages?.length) {
+    formData.append('linked_video_id', link.videoId);
+    formData.append('language_codes', link.languages.join(','));
+  }
   const up = await apiFetch(`${apiBase}/api/library/upload`, { method: 'POST', body: formData });
   if (!up.ok) throw new Error(await readErrorDetail(up));
   alert('Enregistré dans la bibliothèque.');
@@ -51,11 +60,11 @@ export const STUDIO_TOOLS = [
     desc: 'Traduisez un fichier VTT ou TXT vers une ou plusieurs langues cibles.',
   },
   {
-    id: 'tts',
-    path: '/accueil/voix',
-    title: 'Voix (TXT / VTT → audio)',
-    hint: 'Génération ElevenLabs',
-    desc: 'Convertissez un texte en fichiers audio MP3 via ElevenLabs.',
+    id: 'dubbing',
+    path: '/accueil/audio-doublage',
+    title: 'Audio doublage',
+    hint: 'Enregistrer une voix sur une vidéo',
+    desc: 'Enregistrez une piste audio au micro pendant la lecture de la vidéo.',
   },
   {
     id: 'burn',

@@ -70,18 +70,37 @@ export function uploadMultipartWithProgress(
   url: string,
   formData: FormData,
   onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     void (async () => {
+      if (signal?.aborted) {
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
       const tok = await ensureIdToken();
+      if (signal?.aborted) {
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
       const xhr = new XMLHttpRequest();
       xhr.open('POST', url, true);
       if (tok) xhr.setRequestHeader('Authorization', `Bearer ${tok}`);
+      const onAbort = () => xhr.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
       xhr.upload.onprogress = (evt) => {
         if (onProgress && evt.lengthComputable) onProgress(evt.loaded, evt.total);
       };
-      xhr.onerror = () => reject(new Error('Échec du téléversement (erreur réseau).'));
+      xhr.onerror = () => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(new Error('Échec du téléversement (erreur réseau).'));
+      };
+      xhr.onabort = () => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      };
       xhr.onload = () => {
+        signal?.removeEventListener('abort', onAbort);
         let data: Record<string, unknown> = {};
         try {
           data = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
@@ -92,7 +111,7 @@ export function uploadMultipartWithProgress(
         else reject(new Error((data.detail as string) || `Échec du téléversement : ${xhr.status}`));
       };
       xhr.send(formData);
-    })();
+    })().catch(reject);
   });
 }
 

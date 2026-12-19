@@ -9,6 +9,24 @@ from openai import OpenAI
 from io import BytesIO
 
 
+def _normalize_language_code(value: Any) -> str | None:
+    if not value:
+        return None
+    language = str(value).strip().lower().replace("_", "-").split("-", 1)[0]
+    names = {
+        "dutch": "nl",
+        "english": "en",
+        "french": "fr",
+        "kikongo": "kg",
+        "lingala": "ln",
+        "malagasy": "mg",
+        "portuguese": "pt",
+        "tshiluba": "ts",
+    }
+    language = names.get(language, language)
+    return language if len(language) in (2, 3) and language.isalpha() else None
+
+
 def _write_audio_stream_to_file(audio_stream, out_path: Path) -> None:
     """
     ElevenLabs SDK can return bytes, a file-like object, or an iterator of bytes.
@@ -354,6 +372,10 @@ def _openai_transcribe_file(file_path: Path, openai_api_key: str) -> list[dict[s
         )
 
     segments: list[dict[str, Any]] = []
+    language = getattr(resp, "language", None)
+    if isinstance(resp, dict):
+        language = resp.get("language")
+    language = _normalize_language_code(language)
     # openai-python returns pydantic-like objects; handle dict fallback too
     segs = getattr(resp, 'segments', None)
     if segs is None and isinstance(resp, dict):
@@ -369,6 +391,7 @@ def _openai_transcribe_file(file_path: Path, openai_api_key: str) -> list[dict[s
                     'start': float(start or 0.0),
                     'end': float(end or 0.0),
                     'text': (text or '').strip(),
+                    'language': language,
                 })
             except Exception:
                 continue
@@ -376,7 +399,12 @@ def _openai_transcribe_file(file_path: Path, openai_api_key: str) -> list[dict[s
     if not segments:
         txt = getattr(resp, 'text', None) if not isinstance(resp, dict) else resp.get('text')
         if txt:
-            segments.append({'start': 0.0, 'end': 0.0, 'text': str(txt).strip()})
+            segments.append({
+                'start': 0.0,
+                'end': 0.0,
+                'text': str(txt).strip(),
+                'language': language,
+            })
 
     return segments
 
@@ -434,6 +462,9 @@ def _elevenlabs_transcribe_file(
             result = client.speech_to_text.convert(file=f, model_id=model_id)
 
     segments: list[dict[str, Any]] = []
+    language = _normalize_language_code(
+        getattr(result, "language_code", None) or getattr(result, "language", None)
+    )
 
     if hasattr(result, "words") and result.words:
         segments = _segments_from_words(result.words)
@@ -453,6 +484,8 @@ def _elevenlabs_transcribe_file(
     if not segments and hasattr(result, "text") and result.text:
         segments.append({"start": 0.0, "end": 0.0, "text": (result.text or "").strip()})
 
+    for segment in segments:
+        segment["language"] = language
     return segments
 
 

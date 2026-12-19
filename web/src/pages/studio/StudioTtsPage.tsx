@@ -106,7 +106,7 @@ export function StudioTtsPage() {
         open={pickerOpen}
         filterTypes={['vtt', 'text']}
         onClose={() => setPickerOpen(false)}
-        onSelect={(f) => setFile({ kind: 'library', libraryId: f.libraryId, name: f.name })}
+        onSelect={(f) => setFile({ kind: 'library', libraryId: f.id, name: f.name })}
       />
     </StudioPageShell>
   );

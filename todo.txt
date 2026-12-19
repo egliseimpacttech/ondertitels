@@ -28,3 +28,4 @@ cd "C:\Users\kaatd\OneDrive\Desktop\ondertitels"
 & ".\.venv\Scripts\python.exe" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 
 https://youtu.be/tn3li_K9Sqc?si=Ey7rI6yFbs660LCc
+
