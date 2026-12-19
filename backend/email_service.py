@@ -15,6 +15,34 @@ class EmailDeliveryError(RuntimeError):
     pass
 
 
+def invitation_email_configured() -> bool:
+    return bool(config.RESEND_API_KEY and config.INVITE_FROM_EMAIL)
+
+
+INVITATION_SUBJECT = "Invitation à l’espace de travail Ondertitels"
+
+
+def build_invitation_message(
+    recipient: str,
+    password_reset_link: str,
+    verification_link: str | None,
+) -> dict[str, str]:
+    """Plain-text invitation an admin can copy and send from their own mailbox."""
+    verification_text = (
+        f"\n\nConfirmez ensuite votre adresse e-mail : {verification_link}"
+        if verification_link
+        else ""
+    )
+    text = (
+        "Bonjour,\n\n"
+        "Vous êtes autorisé à accéder à l’espace de travail Ondertitels.\n\n"
+        f"Définissez votre mot de passe : {password_reset_link}"
+        f"{verification_text}\n\n"
+        f"Cette invitation a été envoyée à {recipient}."
+    )
+    return {"to": recipient, "subject": INVITATION_SUBJECT, "text": text}
+
+
 def validate_invitation_email_config() -> None:
     if not config.RESEND_API_KEY or not config.INVITE_FROM_EMAIL:
         raise EmailConfigurationError(
@@ -34,19 +62,17 @@ def send_invitation_email(
     safe_password_link = html.escape(password_reset_link, quote=True)
     safe_recipient = html.escape(recipient)
     verification_html = ""
-    verification_text = ""
     if verification_link:
         safe_verification_link = html.escape(verification_link, quote=True)
         verification_html = (
             '<p>Confirmez ensuite votre adresse e-mail : '
             f'<a href="{safe_verification_link}">Confirmer mon adresse e-mail</a>.</p>'
         )
-        verification_text = f"\n\nConfirmez votre adresse e-mail : {verification_link}"
 
     payload = {
         "from": sender,
         "to": [recipient],
-        "subject": "Invitation à l’espace de travail Ondertitels",
+        "subject": INVITATION_SUBJECT,
         "html": (
             "<p>Bonjour,</p>"
             "<p>Vous êtes autorisé à accéder à l’espace de travail Ondertitels.</p>"
@@ -55,13 +81,9 @@ def send_invitation_email(
             f"{verification_html}"
             f"<p>Cette invitation a été envoyée à {safe_recipient}.</p>"
         ),
-        "text": (
-            "Bonjour,\n\n"
-            "Vous êtes autorisé à accéder à l’espace de travail Ondertitels.\n\n"
-            f"Définissez votre mot de passe : {password_reset_link}"
-            f"{verification_text}\n\n"
-            f"Cette invitation a été envoyée à {recipient}."
-        ),
+        "text": build_invitation_message(recipient, password_reset_link, verification_link)[
+            "text"
+        ],
     }
     request = Request(
         "https://api.resend.com/emails",

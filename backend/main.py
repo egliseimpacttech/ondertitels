@@ -65,8 +65,9 @@ from backend import billing, tenants
 from backend.email_service import (
     EmailConfigurationError,
     EmailDeliveryError,
+    build_invitation_message,
+    invitation_email_configured,
     send_invitation_email,
-    validate_invitation_email_config,
 )
 
 app = FastAPI(title="Automatic Subtitles", version="0.1.0")
@@ -4376,16 +4377,15 @@ async def stripe_webhook(request: Request):
 @_api_limit("10/minute")
 async def admin_invite_user(request: Request, email: str = Form(...)):
     """
-    Create the account and send Firebase password and verification links by email.
+    Create the account and return a ready-to-send invitation message.
+
+    The admin copies the message and sends it from their own mailbox. When Resend
+    is configured the app also emails it directly.
     """
     _require_admin(request)
     target_email = (email or "").strip().lower()
     if not target_email or "@" not in target_email:
         raise HTTPException(400, "Invalid email.")
-    try:
-        validate_invitation_email_config()
-    except EmailConfigurationError as exc:
-        raise HTTPException(503, str(exc)) from exc
 
     try:
         try:
@@ -4410,22 +4410,28 @@ async def admin_invite_user(request: Request, email: str = Form(...)):
             if invited_user.email_verified
             else firebase_auth.generate_email_verification_link(target_email)
         )
-        try:
-            await asyncio.to_thread(
-                send_invitation_email,
-                target_email,
-                link,
-                verification_link,
-            )
-        except EmailConfigurationError as exc:
-            raise HTTPException(503, str(exc)) from exc
-        except EmailDeliveryError as exc:
-            logger.warning("Invitation email delivery failed: %s", exc)
-            raise HTTPException(502, str(exc)) from exc
+        message = build_invitation_message(target_email, link, verification_link)
+        email_sent = False
+        email_error = None
+        if invitation_email_configured():
+            try:
+                await asyncio.to_thread(
+                    send_invitation_email,
+                    target_email,
+                    link,
+                    verification_link,
+                )
+                email_sent = True
+            except (EmailConfigurationError, EmailDeliveryError) as exc:
+                # The admin can still copy the message and send it themselves.
+                logger.warning("Invitation email delivery failed: %s", exc)
+                email_error = str(exc)
         return {
             "email": target_email,
-            "email_sent": True,
-            "verification_sent": verification_link is not None,
+            "email_sent": email_sent,
+            "email_error": email_error,
+            "verification_sent": email_sent and verification_link is not None,
+            "message": message,
         }
     except HTTPException:
         raise
