@@ -1365,6 +1365,21 @@ body.cinema-mode .drawer-signout {
   color: #0d2a1f;
 }
 
+/* Phones/tablets: while listening, hide the long language lists so the
+   transcript sits right under the Stop button instead of off-screen. */
+@media (max-width: 959px) {
+  .live-layout.is-listening .live-controls fieldset,
+  .live-layout.is-listening .live-note {
+    display: none;
+  }
+
+  .live-layout.is-listening .live-stream {
+    max-height: none;
+    min-height: 50vh;
+    scroll-margin-top: 80px;
+  }
+}
+
 @media (max-width: 700px) {
   .live-stream-head,
   .live-line {

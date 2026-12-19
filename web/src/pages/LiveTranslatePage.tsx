@@ -94,7 +94,9 @@ export function LiveTranslatePage() {
         if (data.asr_provider) setAsrProvider(data.asr_provider);
         if (data.mt_provider) setMtProvider(data.mt_provider);
         if (data.empty || !(data.text || '').trim()) {
-          setPartialHint(listeningRef.current ? 'À l’écoute…' : 'Prêt.');
+          setPartialHint(
+            listeningRef.current ? 'À l’écoute… (aucune parole détectée)' : 'Prêt.',
+          );
           continue;
         }
         setLines((prev) => [
@@ -202,6 +204,12 @@ export function LiveTranslatePage() {
       setListening(true);
       setPartialHint('À l’écoute…');
       startSegment();
+      // On phones the transcript panel sits below the settings: bring it into view.
+      if (window.matchMedia('(max-width: 959px)').matches) {
+        window.setTimeout(() => {
+          scrollRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 80);
+      }
     } catch (e) {
       setError(
         e instanceof Error
@@ -243,7 +251,7 @@ export function LiveTranslatePage() {
         </p>
       </motion.section>
 
-      <section className="live-layout">
+      <section className={`live-layout ${listening ? 'is-listening' : ''}`}>
         <aside className="panel live-controls">
           <div className="panel-head">
             <div className="panel-icon">
