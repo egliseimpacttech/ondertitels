@@ -34,3 +34,15 @@ output/
 uploads/
 tmp/
 temp/
+
+# Library media lives in Google Cloud Storage, never in git
+library/**/*.mp4
+library/**/*.mov
+library/**/*.mkv
+library/**/*.webm
+library/**/*.m4a
+library/**/*.mp3
+library/**/*.wav
+# Videos that were stored with a .vtt extension
+library/ministere-apostolique-impact/b2e39481-61d2-4449-9c19-666fb9111ae4.vtt
+library/ministere-apostolique-impact/d63695f5-1d05-40a5-8571-875afdee3a84.vtt
