@@ -77,3 +77,24 @@ def test_send_invitation_email_surfaces_resend_rejection(monkeypatch):
             "https://auth.example/reset",
             None,
         )
+
+
+def test_build_invitation_message_contains_links_for_manual_sending():
+    message = email_service.build_invitation_message(
+        "person@example.com",
+        "https://auth.example/reset?oobCode=reset",
+        "https://auth.example/verify?oobCode=verify",
+    )
+
+    assert message["to"] == "person@example.com"
+    assert message["subject"] == email_service.INVITATION_SUBJECT
+    assert "https://auth.example/reset?oobCode=reset" in message["text"]
+    assert "https://auth.example/verify?oobCode=verify" in message["text"]
+
+
+def test_build_invitation_message_without_verification_link():
+    message = email_service.build_invitation_message(
+        "person@example.com", "https://auth.example/reset", None
+    )
+
+    assert "Confirmez" not in message["text"]

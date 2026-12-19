@@ -5,6 +5,7 @@ import { useAuth } from '@/context/AuthContext';
 import { apiBase, apiJson } from '@/lib/api';
 
 type Member = { email: string; role: string };
+type InviteMessage = { to: string; subject: string; text: string };
 
 function formatStorage(bytes: number) {
   return `${(bytes / 1_000_000_000).toFixed(2)} Go`;
@@ -19,6 +20,9 @@ export function AdminPage() {
   const [billingBusy, setBillingBusy] = useState(false);
   const [invited, setInvited] = useState<string | null>(null);
   const [verificationSent, setVerificationSent] = useState(false);
+  const [emailSent, setEmailSent] = useState(false);
+  const [inviteMessage, setInviteMessage] = useState<InviteMessage | null>(null);
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadMembers = useCallback(async () => {
@@ -58,6 +62,8 @@ export function AdminPage() {
   async function invite() {
     setError(null);
     setInvited(null);
+    setInviteMessage(null);
+    setCopied(false);
     if (!email.trim()) {
       setError('Saisissez une adresse e-mail.');
       return;
@@ -70,18 +76,31 @@ export function AdminPage() {
         email?: string;
         email_sent?: boolean;
         verification_sent?: boolean;
+        message?: InviteMessage;
       }>(
         `${apiBase}/api/admin/invite`,
         { method: 'POST', body: fd },
       );
       setInvited(data.email || email.trim());
       setVerificationSent(data.verification_sent === true);
+      setEmailSent(data.email_sent === true);
+      setInviteMessage(data.message ?? null);
       setEmail('');
       await loadMembers();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Échec de l’invitation.');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function copyInviteMessage() {
+    if (!inviteMessage) return;
+    try {
+      await navigator.clipboard.writeText(inviteMessage.text);
+      setCopied(true);
+    } catch {
+      setError('Copie impossible : sélectionnez le texte et copiez-le manuellement.');
     }
   }
 
@@ -198,7 +217,7 @@ export function AdminPage() {
           </label>
           <div className="form-actions">
             <Button disabled={busy || !isActive} onClick={() => void invite()}>
-              {busy ? 'Envoi…' : 'Autoriser et inviter'}
+              {busy ? 'Préparation…' : 'Autoriser et inviter'}
             </Button>
           </div>
           {members.length ? (
@@ -219,10 +238,41 @@ export function AdminPage() {
               ))}
             </ul>
           ) : null}
-          {invited ? (
+          {invited && emailSent ? (
             <div className="message">
               Un e-mail d’invitation a été envoyé à <b>{invited}</b> avec le lien pour définir le
               mot de passe{verificationSent ? ' et confirmer l’adresse e-mail.' : '.'}
+            </div>
+          ) : null}
+          {invited && !emailSent && inviteMessage ? (
+            <div className="message invite-message">
+              <p style={{ marginTop: 0 }}>
+                <b>{invited}</b> est autorisé. Copiez ce message et envoyez-le à cette adresse
+                depuis votre propre messagerie.
+              </p>
+              <p style={{ margin: '8px 0 4px' }}>
+                <b>Objet :</b> {inviteMessage.subject}
+              </p>
+              <textarea
+                readOnly
+                value={inviteMessage.text}
+                rows={9}
+                style={{ width: '100%', fontFamily: 'inherit', fontSize: '0.9rem' }}
+                onFocus={(event) => event.currentTarget.select()}
+              />
+              <div className="form-actions">
+                <Button size="sm" onClick={() => void copyInviteMessage()}>
+                  {copied ? 'Copié ✓' : 'Copier le message'}
+                </Button>
+                <a
+                  className="btn btn-secondary btn-small"
+                  href={`mailto:${encodeURIComponent(inviteMessage.to)}?subject=${encodeURIComponent(
+                    inviteMessage.subject,
+                  )}&body=${encodeURIComponent(inviteMessage.text)}`}
+                >
+                  Ouvrir dans ma messagerie
+                </a>
+              </div>
             </div>
           ) : null}
         </section>
