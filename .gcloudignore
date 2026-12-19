@@ -19,3 +19,11 @@ __pycache__/
 # Git metadata
 .git/
 
+
+# Dependencies and build output: Cloud Build installs/builds these itself
+.venv/
+venv/
+node_modules/
+web/node_modules/
+web/dist/
+.pytest_cache/
