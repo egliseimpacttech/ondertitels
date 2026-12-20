@@ -71,6 +71,13 @@ export function LiveTranslatePage() {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
   }, [lines, partial]);
 
+  // On phones the error banner sits in the transcript panel below the settings.
+  useEffect(() => {
+    if (error && window.matchMedia('(max-width: 959px)').matches) {
+      scrollRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [error]);
+
   const translateLine = useCallback(async (id: string, text: string) => {
     const { target, preacherLang: source } = settingsRef.current;
     try {
@@ -346,6 +353,11 @@ export function LiveTranslatePage() {
             <span>Original</span>
             <span>{targetLabel}</span>
           </div>
+          {listening || error ? (
+            <div className={`live-stream-status ${error ? 'is-error' : ''}`} role="status">
+              {error ?? statusText}
+            </div>
+          ) : null}
           {!visibleLines.length && !partial ? (
             <div className="live-empty">
               {listening

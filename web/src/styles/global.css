@@ -1379,6 +1379,22 @@ body.cinema-mode .drawer-signout {
   opacity: 0.8;
 }
 
+.live-stream-status {
+  position: sticky;
+  top: 46px;
+  z-index: 1;
+  padding: 8px 18px;
+  font-size: 0.85rem;
+  font-weight: 650;
+  background: rgba(26, 107, 76, 0.08);
+  color: var(--green, #1a6b4c);
+}
+
+.live-stream-status.is-error {
+  background: #fdecea;
+  color: #b42318;
+}
+
 .live-line.is-filtered {
   opacity: 0.4;
 }
