@@ -16,6 +16,8 @@ import urllib.request
 import zipfile
 import uuid
 from urllib.parse import quote
+from urllib.error import HTTPError as UrlHTTPError
+from urllib.request import Request as UrlRequest, urlopen
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 
@@ -2874,6 +2876,123 @@ async def translate_txt_file(
     asyncio.create_task(asyncio.to_thread(_run_txt_translation_only, job_id, input_path, out_path, [lang], on_progress))
 
     return {"job_id": job_id, "status_url": f"/api/status/{job_id}"}
+
+
+def _live_translate_text_sync(text: str, source: str, target: str) -> tuple[str, str | None]:
+    """Translate one live sentence: local/VPS Ollama first, then DeepL/OpenAI."""
+    if source not in ("", "auto") and source == target:
+        return text, "passthrough"
+
+    has_local_mt = bool(config.LOCAL_INFERENCE) and local_translate_available(
+        config.OLLAMA_BASE_URL,
+        api_token=config.OLLAMA_API_TOKEN,
+    )
+    has_cloud_mt = bool(config.DEEPL_API_KEY or config.OPENAI_API_KEY)
+    errors: list[str] = []
+
+    if has_local_mt:
+        try:
+            translation, provider = local_translate_text(
+                text,
+                target,
+                source,
+                ollama_base_url=config.OLLAMA_BASE_URL,
+                ollama_model=config.OLLAMA_TRANSLATE_MODEL,
+                nllb_model=config.LOCAL_NLLB_MODEL,
+                ollama_api_token=config.OLLAMA_API_TOKEN,
+                prefer=config.LOCAL_TRANSLATE_PREFER,
+            )
+            if (translation or "").strip():
+                return translation.strip(), provider
+        except Exception as mt_err:
+            errors.append(f"local MT: {mt_err}")
+            logger.warning("Local MT failed: %s", mt_err)
+
+    if has_cloud_mt:
+        try:
+            translated_list = translate_segments(
+                [{"text": text, "start": 0.0, "end": 0.0}],
+                target,
+                "" if source in ("", "auto") else source,
+                config.DEEPL_API_KEY,
+                config.OPENAI_API_KEY,
+            )
+            translation = (translated_list[0] if translated_list else "").strip()
+            if translation:
+                return translation, "deepl_openai"
+        except Exception as cloud_mt_err:
+            errors.append(f"cloud MT: {cloud_mt_err}")
+            logger.warning("Cloud MT failed: %s", cloud_mt_err)
+
+    if not (has_local_mt or has_cloud_mt):
+        errors.append("no MT provider configured")
+    raise RuntimeError("Translation failed. " + " | ".join(errors))
+
+
+@app.post("/api/live/realtime-token")
+@_api_limit("30/minute")
+async def live_realtime_token(request: Request):
+    """
+    Single-use ElevenLabs token so the browser can stream to Scribe v3 Live
+    without ever seeing the API key. Valid 15 minutes, consumed on connect.
+    """
+    api_key = (config.ELEVENLABS_API_KEY or "").strip()
+    if not api_key:
+        raise HTTPException(503, "La traduction live nécessite ELEVENLABS_API_KEY.")
+
+    def _create() -> str:
+        req = UrlRequest(
+            "https://api.elevenlabs.io/v1/single-use-token/realtime_scribe",
+            data=b"",
+            headers={"xi-api-key": api_key},
+            method="POST",
+        )
+        with urlopen(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        token = (body or {}).get("token")
+        if not token:
+            raise RuntimeError("ElevenLabs returned no token.")
+        return token
+
+    try:
+        token = await asyncio.to_thread(_create)
+    except UrlHTTPError as exc:
+        logger.warning("ElevenLabs token request failed: HTTP %s", exc.code)
+        raise HTTPException(502, f"ElevenLabs token refusé (HTTP {exc.code}).") from exc
+    except Exception as exc:
+        logger.warning("ElevenLabs token request failed: %s", exc)
+        raise HTTPException(502, "Impossible d’obtenir un token ElevenLabs.") from exc
+    return {"token": token}
+
+
+@app.post("/api/live/translate-text")
+@_api_limit("240/minute")
+async def live_translate_text(
+    request: Request,
+    text: str = Form(...),
+    target_lang: str = Form("nl"),
+    source_lang: str = Form("fr"),
+):
+    """Translate one finished sentence from the realtime transcript."""
+    target = (target_lang or "").strip().lower()
+    source = (source_lang or "auto").strip().lower()
+    if target not in config.TARGET_LANGUAGES:
+        raise HTTPException(400, f"Unsupported target language: {target}")
+    if source not in ("auto", "") and source not in config.TARGET_LANGUAGES:
+        raise HTTPException(400, f"Unsupported source language: {source}")
+    clean = (text or "").strip()
+    if not clean:
+        return {"translation": "", "mt_provider": None}
+    if len(clean) > 4000:
+        raise HTTPException(400, "Texte trop long.")
+    try:
+        translation, provider = await asyncio.to_thread(
+            _live_translate_text_sync, clean, source, target
+        )
+    except Exception as exc:
+        logger.warning("Live text translation failed: %s", exc)
+        raise HTTPException(502, f"Traduction échouée : {exc}") from exc
+    return {"translation": translation, "mt_provider": provider}
 
 
 @app.post("/api/live/translate-chunk")

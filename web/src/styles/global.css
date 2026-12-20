@@ -1365,6 +1365,39 @@ body.cinema-mode .drawer-signout {
   color: #0d2a1f;
 }
 
+.live-interpreter label,
+.live-show-filtered {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.live-show-filtered {
+  margin-top: 10px;
+  opacity: 0.8;
+}
+
+.live-line.is-filtered {
+  opacity: 0.4;
+}
+
+.live-line.is-partial .live-line-source {
+  font-style: italic;
+  opacity: 0.55;
+}
+
+.live-line.is-partial .live-line-target {
+  opacity: 0.4;
+}
+
+.live-line-target.is-failed {
+  color: #b42318;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
 /* Phones/tablets: while listening, hide the long language lists so the
    transcript sits right under the Stop button instead of off-screen. */
 @media (max-width: 959px) {

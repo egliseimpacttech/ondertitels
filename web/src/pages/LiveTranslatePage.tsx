@@ -3,140 +3,142 @@ import { motion } from 'framer-motion';
 import { Mic, MicOff, Radio, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { LangGrid } from '@/components/ui/LangGrid';
-import { apiBase, apiFetch, readErrorDetail } from '@/lib/api';
-import { pickAudioRecordingMime } from '@/lib/audioRecording';
+import { apiBase, apiFetch, apiJson, readErrorDetail } from '@/lib/api';
 import { TARGET_LANGUAGES } from '@/lib/languages';
+import {
+  DEFAULT_KEYTERMS,
+  InterpreterFilter,
+  RealtimeScribeSession,
+  type FinishedSegment,
+  type PreacherLang,
+  type RealtimeConfig,
+} from '@/lib/realtimeScribe';
 
 type LiveLine = {
   id: string;
   source: string;
-  translation: string;
-  at: number;
+  translation: string | null;
+  filtered: boolean;
+  failed?: boolean;
 };
 
-type ChunkResult = {
-  text?: string;
-  translation?: string;
-  empty?: boolean;
-  asr_provider?: 'local_whisper' | 'huggingface' | 'openai' | 'elevenlabs' | null;
-  mt_provider?: 'ollama' | 'nllb' | 'deepl_openai' | 'passthrough' | null;
-};
-
-const CHUNK_MS = 5000;
-const SOURCE_OPTIONS = [
-  { code: 'auto', label: 'Auto' },
-  { code: 'fr', label: 'Français' },
-  { code: 'nl', label: 'Néerlandais' },
-  { code: 'en', label: 'Anglais' },
-  ...TARGET_LANGUAGES.filter((l) => !['fr', 'nl', 'en'].includes(l.code)),
+const PREACHER_OPTIONS: { code: PreacherLang; label: string; interpreter: string; interpreterLabel: string }[] = [
+  { code: 'fr', label: 'Français', interpreter: 'nl', interpreterLabel: 'néerlandais' },
+  { code: 'en', label: 'Anglais', interpreter: 'fr', interpreterLabel: 'français' },
 ];
+
+const MAX_RECONNECTS = 5;
+
+type WakeLockSentinelLike = { release: () => Promise<void> };
 
 export function LiveTranslatePage() {
   const [listening, setListening] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [targetLang, setTargetLang] = useState<string[]>(['nl']);
-  const [sourceLang, setSourceLang] = useState('fr');
+  const [preacherLang, setPreacherLang] = useState<PreacherLang>('fr');
+  const [interpreterOn, setInterpreterOn] = useState(true);
+  const [showFiltered, setShowFiltered] = useState(false);
   const [lines, setLines] = useState<LiveLine[]>([]);
-  const [partialHint, setPartialHint] = useState('Prêt.');
-  const [asrProvider, setAsrProvider] = useState<string | null>(null);
-  const [mtProvider, setMtProvider] = useState<string | null>(null);
+  const [partial, setPartial] = useState('');
+  const [filteredCount, setFilteredCount] = useState(0);
 
+  const sessionRef = useRef<RealtimeScribeSession | null>(null);
   const mediaRef = useRef<MediaStream | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
   const listeningRef = useRef(false);
-  const queueRef = useRef<Blob[]>([]);
-  const processingRef = useRef(false);
-  const targetRef = useRef(targetLang[0] || 'nl');
-  const sourceRef = useRef(sourceLang);
+  const reconnectsRef = useRef(0);
+  const filterRef = useRef(new InterpreterFilter());
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
+  const preacher = PREACHER_OPTIONS.find((p) => p.code === preacherLang) ?? PREACHER_OPTIONS[0];
+  const settingsRef = useRef({
+    target: targetLang[0] || 'nl',
+    preacherLang,
+    interpreterLang: preacher.interpreter,
+    interpreterOn,
+  });
   useEffect(() => {
-    targetRef.current = targetLang[0] || 'nl';
-  }, [targetLang]);
-
-  useEffect(() => {
-    sourceRef.current = sourceLang;
-  }, [sourceLang]);
+    settingsRef.current = {
+      target: targetLang[0] || 'nl',
+      preacherLang,
+      interpreterLang: preacher.interpreter,
+      interpreterOn,
+    };
+  }, [targetLang, preacherLang, preacher.interpreter, interpreterOn]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
-  }, [lines, busy]);
+  }, [lines, partial]);
 
-  const processQueue = useCallback(async () => {
-    if (processingRef.current) return;
-    processingRef.current = true;
-    setBusy(true);
+  const translateLine = useCallback(async (id: string, text: string) => {
+    const { target, preacherLang: source } = settingsRef.current;
     try {
-      while (queueRef.current.length) {
-        const blob = queueRef.current.shift();
-        if (!blob || blob.size < 800) continue;
-
-        setPartialHint('Transcription & traduction…');
-        const ext = blob.type.includes('mp4')
-          ? 'mp4'
-          : blob.type.includes('ogg')
-            ? 'ogg'
-            : 'webm';
-        const fd = new FormData();
-        fd.append('audio', blob, `chunk.${ext}`);
-        fd.append('target_lang', targetRef.current);
-        fd.append('source_lang', sourceRef.current);
-
-        const res = await apiFetch(`${apiBase}/api/live/translate-chunk`, {
-          method: 'POST',
-          body: fd,
-        });
-        if (!res.ok) {
-          throw new Error(await readErrorDetail(res));
-        }
-        const data = (await res.json()) as ChunkResult;
-        if (data.asr_provider) setAsrProvider(data.asr_provider);
-        if (data.mt_provider) setMtProvider(data.mt_provider);
-        if (data.empty || !(data.text || '').trim()) {
-          setPartialHint(
-            listeningRef.current ? 'À l’écoute… (aucune parole détectée)' : 'Prêt.',
-          );
-          continue;
-        }
-        setLines((prev) => [
-          ...prev,
-          {
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            source: (data.text || '').trim(),
-            translation: (data.translation || data.text || '').trim(),
-            at: Date.now(),
-          },
-        ]);
-        setError(null);
-        setPartialHint(listeningRef.current ? 'À l’écoute…' : 'Prêt.');
-      }
+      const fd = new FormData();
+      fd.append('text', text);
+      fd.append('target_lang', target);
+      fd.append('source_lang', source);
+      const res = await apiFetch(`${apiBase}/api/live/translate-text`, { method: 'POST', body: fd });
+      if (!res.ok) throw new Error(await readErrorDetail(res));
+      const data = (await res.json()) as { translation?: string };
+      setLines((prev) =>
+        prev.map((l) => (l.id === id ? { ...l, translation: (data.translation || text).trim() } : l)),
+      );
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Erreur live');
-      setPartialHint('Erreur — réessayez.');
-    } finally {
-      processingRef.current = false;
-      setBusy(false);
-      if (queueRef.current.length) void processQueue();
+      setLines((prev) =>
+        prev.map((l) =>
+          l.id === id
+            ? { ...l, translation: e instanceof Error ? e.message : 'Traduction échouée', failed: true }
+            : l,
+        ),
+      );
     }
+  }, []);
+
+  const onSegment = useCallback(
+    (seg: FinishedSegment) => {
+      const { preacherLang: src, interpreterLang, interpreterOn: interp } = settingsRef.current;
+      const filtered = interp && filterRef.current.isInterpreter(seg, src, interpreterLang);
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setLines((prev) => [...prev, { id, source: seg.text, translation: null, filtered }]);
+      if (filtered) {
+        setFilteredCount((n) => n + 1);
+        return;
+      }
+      void translateLine(id, seg.text);
+    },
+    [translateLine],
+  );
+
+  const fetchConfig = useCallback(async (): Promise<RealtimeConfig> => {
+    const { token } = await apiJson<{ token: string }>(`${apiBase}/api/live/realtime-token`, {
+      method: 'POST',
+    });
+    const s = settingsRef.current;
+    return {
+      token,
+      preacherLang: s.preacherLang,
+      interpreterLang: s.interpreterOn ? s.interpreterLang : null,
+      keyterms: DEFAULT_KEYTERMS,
+    };
+  }, []);
+
+  const releaseWakeLock = useCallback(() => {
+    void wakeLockRef.current?.release().catch(() => undefined);
+    wakeLockRef.current = null;
   }, []);
 
   const stopListening = useCallback(() => {
     listeningRef.current = false;
     setListening(false);
-    const rec = recorderRef.current;
-    if (rec && rec.state !== 'inactive') {
-      try {
-        rec.stop();
-      } catch {
-        /* ignore */
-      }
-    }
-    recorderRef.current = null;
+    setConnected(false);
+    setPartial('');
+    sessionRef.current?.stop();
+    sessionRef.current = null;
     mediaRef.current?.getTracks().forEach((t) => t.stop());
     mediaRef.current = null;
-    setPartialHint(queueRef.current.length || processingRef.current ? 'Finalisation…' : 'Arrêté.');
-  }, []);
+    releaseWakeLock();
+  }, [releaseWakeLock]);
 
   const startListening = useCallback(async () => {
     setError(null);
@@ -146,65 +148,57 @@ export function LiveTranslatePage() {
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          channelCount: 1,
-        },
+        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
       });
       mediaRef.current = stream;
-      const mime = pickAudioRecordingMime();
-
-      const startSegment = () => {
-        if (!listeningRef.current || !mediaRef.current) return;
-        const rec = mime
-          ? new MediaRecorder(mediaRef.current, { mimeType: mime })
-          : new MediaRecorder(mediaRef.current);
-        const parts: Blob[] = [];
-
-        rec.ondataavailable = (evt) => {
-          if (evt.data && evt.data.size > 0) parts.push(evt.data);
-        };
-        rec.onerror = () => {
-          setError('Erreur d’enregistrement micro.');
-          stopListening();
-        };
-        rec.onstop = () => {
-          const type = mime || parts[0]?.type || 'audio/webm';
-          const blob = new Blob(parts, { type });
-          if (blob.size >= 800) {
-            // Keep live latency low: only queue the latest chunk if still busy
-            if (queueRef.current.length >= 1 || processingRef.current) {
-              queueRef.current = [blob];
-            } else {
-              queueRef.current.push(blob);
-            }
-            void processQueue();
-          }
-          // Complete files per segment (timeslice chunks are often invalid WebM alone)
-          if (listeningRef.current) {
-            window.setTimeout(startSegment, 40);
-          }
-        };
-
-        recorderRef.current = rec;
-        rec.start();
-        window.setTimeout(() => {
-          if (recorderRef.current === rec && rec.state === 'recording') {
-            try {
-              rec.stop();
-            } catch {
-              /* ignore */
-            }
-          }
-        }, CHUNK_MS);
-      };
-
+      filterRef.current.reset();
+      reconnectsRef.current = 0;
       listeningRef.current = true;
       setListening(true);
-      setPartialHint('À l’écoute…');
-      startSegment();
-      // On phones the transcript panel sits below the settings: bring it into view.
+
+      const session = new RealtimeScribeSession(stream, {
+        onReady: () => {
+          reconnectsRef.current = 0;
+          setConnected(true);
+        },
+        onPartial: (p) => {
+          const { interpreterOn: interp, interpreterLang } = settingsRef.current;
+          setPartial(interp && p.lang === interpreterLang ? '' : p.text);
+        },
+        onSegment,
+        onError: (message) => setError(message),
+        onClose: (unexpected) => {
+          setConnected(false);
+          if (!unexpected || !listeningRef.current) return;
+          if (reconnectsRef.current >= MAX_RECONNECTS) {
+            setError('Connexion perdue. Appuyez sur Démarrer pour réessayer.');
+            stopListening();
+            return;
+          }
+          reconnectsRef.current += 1;
+          window.setTimeout(() => {
+            if (!listeningRef.current) return;
+            void fetchConfig()
+              .then((cfg) => sessionRef.current?.reconnect(cfg))
+              .catch((e: unknown) => {
+                setError(e instanceof Error ? e.message : 'Reconnexion impossible.');
+                stopListening();
+              });
+          }, 1000);
+        },
+      });
+      sessionRef.current = session;
+      await session.start(await fetchConfig());
+
+      try {
+        const wl = (navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
+        }).wakeLock;
+        if (wl) wakeLockRef.current = await wl.request('screen');
+      } catch {
+        /* screen may still dim; not critical */
+      }
+
       if (window.matchMedia('(max-width: 959px)').matches) {
         window.setTimeout(() => {
           scrollRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -212,28 +206,24 @@ export function LiveTranslatePage() {
       }
     } catch (e) {
       setError(
-        e instanceof Error
-          ? e.message
-          : 'Impossible d’accéder au micro. Vérifiez les permissions.',
+        e instanceof Error ? e.message : 'Impossible d’accéder au micro. Vérifiez les permissions.',
       );
-      setPartialHint('Micro refusé.');
+      stopListening();
     }
-  }, [processQueue, stopListening]);
+  }, [fetchConfig, onSegment, stopListening]);
 
-  useEffect(() => {
-    return () => {
-      listeningRef.current = false;
-      try {
-        recorderRef.current?.stop();
-      } catch {
-        /* ignore */
-      }
-      mediaRef.current?.getTracks().forEach((t) => t.stop());
-    };
-  }, []);
+  useEffect(() => () => stopListening(), [stopListening]);
 
   const targetLabel =
     TARGET_LANGUAGES.find((l) => l.code === targetLang[0])?.label || targetLang[0];
+  const visibleLines = showFiltered ? lines : lines.filter((l) => !l.filtered);
+  const statusText = !listening
+    ? 'Prêt.'
+    : connected
+      ? partial
+        ? 'Transcription en cours…'
+        : 'À l’écoute…'
+      : 'Connexion…';
 
   return (
     <div className="page page--wide">
@@ -246,8 +236,8 @@ export function LiveTranslatePage() {
         <p className="hero-kicker">Culte en direct</p>
         <h1>Traduction live</h1>
         <p>
-          Parlez au micro. ASR ElevenLabs Scribe v2. Vertaling: DeepL/OpenAI als keys
-          aanwezig zijn, anders Ollama.
+          Transcription en continu avec ElevenLabs Scribe v3 Live. L’interprète peut être filtré
+          automatiquement.
         </p>
       </motion.section>
 
@@ -262,27 +252,39 @@ export function LiveTranslatePage() {
                 Réglages
               </h2>
               <p className="panel-desc" style={{ marginBottom: 0 }}>
-                Langue source & cible
+                Prédicateur, interprète & traduction
               </p>
             </div>
           </div>
 
           <fieldset>
-            <legend>Langue parlée (source)</legend>
+            <legend>Langue du prédicateur</legend>
             <div className="lang-grid">
-              {SOURCE_OPTIONS.map((opt) => (
+              {PREACHER_OPTIONS.map((opt) => (
                 <label key={opt.code}>
                   <input
                     type="radio"
-                    name="liveSource"
-                    checked={sourceLang === opt.code}
+                    name="livePreacher"
+                    checked={preacherLang === opt.code}
                     disabled={listening}
-                    onChange={() => setSourceLang(opt.code)}
+                    onChange={() => setPreacherLang(opt.code)}
                   />
                   {opt.label}
                 </label>
               ))}
             </div>
+          </fieldset>
+
+          <fieldset className="live-interpreter">
+            <legend>Interprète</legend>
+            <label>
+              <input
+                type="checkbox"
+                checked={interpreterOn}
+                onChange={(e) => setInterpreterOn(e.target.checked)}
+              />
+              Filtrer l’interprète ({preacher.interpreterLabel})
+            </label>
           </fieldset>
 
           <fieldset>
@@ -310,42 +312,32 @@ export function LiveTranslatePage() {
               disabled={!lines.length && !error}
               onClick={() => {
                 setLines([]);
+                setFilteredCount(0);
                 setError(null);
-                setPartialHint(listening ? 'À l’écoute…' : 'Prêt.');
               }}
             >
               <Trash2 size={16} /> Effacer
             </Button>
           </div>
 
-          <div className={`live-status ${listening ? 'live' : ''} ${busy ? 'busy' : ''}`}>
+          <div className={`live-status ${listening ? 'live' : ''} ${partial ? 'busy' : ''}`}>
             <span className="live-status-dot" aria-hidden />
-            <span>{partialHint}</span>
+            <span>{statusText}</span>
           </div>
+          {listening && interpreterOn ? (
+            <label className="live-show-filtered">
+              <input
+                type="checkbox"
+                checked={showFiltered}
+                onChange={(e) => setShowFiltered(e.target.checked)}
+              />
+              Montrer l’interprète ({filteredCount})
+            </label>
+          ) : null}
           {error ? <div className="message error">{error}</div> : null}
           <p className="live-note">
-            Latence typique 2–6 s. Pour un culte : micro près de la chaire, Français → {targetLabel}.
-            {asrProvider || mtProvider
-              ? ` ASR : ${
-                  asrProvider === 'local_whisper'
-                    ? 'faster-whisper (local)'
-                    : asrProvider === 'huggingface'
-                      ? 'Hugging Face'
-                      : asrProvider === 'openai'
-                        ? 'OpenAI'
-                        : asrProvider === 'elevenlabs'
-                          ? 'ElevenLabs'
-                          : '—'
-                } · MT : ${
-                  mtProvider === 'ollama'
-                    ? 'Ollama/Qwen'
-                    : mtProvider === 'nllb'
-                      ? 'NLLB'
-                      : mtProvider === 'deepl_openai'
-                        ? 'DeepL/OpenAI'
-                        : mtProvider || '—'
-                }.`
-              : ' Setup : configurez ELEVENLABS_API_KEY pour la transcription live.'}
+            Pour un culte : micro près de la chaire, {preacher.label} → {targetLabel}. Les phrases de
+            l’interprète en {preacher.interpreterLabel} sont masquées quand le filtre est actif.
           </p>
         </aside>
 
@@ -354,20 +346,28 @@ export function LiveTranslatePage() {
             <span>Original</span>
             <span>{targetLabel}</span>
           </div>
-          {!lines.length ? (
+          {!visibleLines.length && !partial ? (
             <div className="live-empty">
               {listening
-                ? 'Parlez clairement… les lignes apparaîtront ici.'
+                ? 'Parlez clairement… les phrases apparaîtront ici.'
                 : 'Appuyez sur Démarrer pour commencer la traduction live.'}
             </div>
           ) : (
             <ul className="live-lines">
-              {lines.map((line) => (
-                <li key={line.id} className="live-line">
+              {visibleLines.map((line) => (
+                <li key={line.id} className={`live-line ${line.filtered ? 'is-filtered' : ''}`}>
                   <p className="live-line-source">{line.source}</p>
-                  <p className="live-line-target">{line.translation}</p>
+                  <p className={`live-line-target ${line.failed ? 'is-failed' : ''}`}>
+                    {line.filtered ? '— interprète —' : (line.translation ?? '…')}
+                  </p>
                 </li>
               ))}
+              {partial ? (
+                <li className="live-line is-partial">
+                  <p className="live-line-source">{partial}</p>
+                  <p className="live-line-target">…</p>
+                </li>
+              ) : null}
             </ul>
           )}
         </div>
